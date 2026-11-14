@@ -344,6 +344,8 @@ If the project includes \`zmp-sdk\` or is executed in Zalo Mini App mode (\`com 
   import { getUserInfo, getPhoneNumber } from "zmp-sdk/apis";
   \`\`\`
 - The dev engine automatically provides mock data for native ZMP APIs during local browser development.
+- \`nativeStorage\` takes plain string arguments, never an object: \`nativeStorage.getItem("token")\`, \`nativeStorage.setItem("token", value)\`, \`nativeStorage.removeItem("token")\`. Passing \`{ key: "token" }\` throws, and a surrounding \`try/catch\` hides it.
+- Inside Zalo, cookies may not persist (e.g. \`com dev\` over a tunnel): store the login token with \`nativeStorage\` as well, and read it back when the cookie is missing.
 - Package for deployment via \`com build --target zalo\` to generate \`dist/\` with \`app-config.json\`.
 
 ---
