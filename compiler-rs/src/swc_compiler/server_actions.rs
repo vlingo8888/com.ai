@@ -2,7 +2,8 @@
 //! - react-server layer: every exported function of a `"use server"` module, and every function
 //!   whose body starts with `"use server"`, is registered with `registerServerReference` under a
 //!   stable id. Inline actions are hoisted to module level; the variables they close over become
-//!   leading parameters, bound at the original site (`$$ACTION_0.bind(null, a, b)`).
+//!   one leading parameter, sealed (encrypted) at the original site
+//!   (`$$ACTION_0.bind(null, __nata_seal(id, [a, b]))`) and opened by the action.
 //! - browser and SSR layers: a `"use server"` module is replaced by `createServerReference` stubs,
 //!   so its code never reaches the client.
 
@@ -125,12 +126,28 @@ impl Visit for Used {
     }
 }
 
+/// `name("id", arg)`
+fn helper_call(name: &str, id: &str, arg: Expr) -> Expr {
+    Expr::Call(CallExpr {
+        span: DUMMY_SP,
+        ctxt: SyntaxContext::empty(),
+        callee: Callee::Expr(Box::new(Expr::Ident(Ident::new_no_ctxt(name.into(), DUMMY_SP)))),
+        args: vec![
+            ExprOrSpread { spread: None, expr: Box::new(Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: id.into(), raw: None }))) },
+            ExprOrSpread { spread: None, expr: Box::new(arg) },
+        ],
+        type_args: None,
+    })
+}
+
 struct InlineHoister<'a> {
     rel: &'a str,
     top_level: SyntaxContext,
     unresolved: SyntaxContext,
     counter: usize,
     hoisted: Vec<(String, Function, Vec<Ident>)>,
+    /// Some hoisted action closes over variables (needs the seal/open helpers)
+    sealed: bool,
 }
 
 impl InlineHoister<'_> {
@@ -151,21 +168,46 @@ impl InlineHoister<'_> {
             .filter(|i| !declared.0.contains(&(i.sym.clone(), i.ctxt)))
             .collect();
 
-        // Captured variables come first, bound at the call site
-        let mut params: Vec<Param> = captured
-            .iter()
-            .map(|i| Param { span: DUMMY_SP, decorators: vec![], pat: Pat::Ident(BindingIdent { id: i.clone(), type_ann: None }) })
-            .collect();
-        params.append(&mut function.params);
-        function.params = params;
-        function.is_async = true;
-
+        let id = action_id(self.rel, &name);
         let callee = Ident::new_no_ctxt(name.clone().into(), DUMMY_SP);
         let expr = if captured.is_empty() {
             Expr::Ident(callee)
         } else {
-            let mut args = vec![ExprOrSpread { spread: None, expr: Box::new(Expr::Lit(Lit::Null(Null { span: DUMMY_SP }))) }];
-            args.extend(captured.iter().map(|i| ExprOrSpread { spread: None, expr: Box::new(Expr::Ident(i.clone())) }));
+            // The captured variables travel through the browser sealed in one bound argument
+            // (`$$ACTION_0.bind(null, __nata_seal(id, [a, b]))`); the action opens them first
+            // (`const [a, b] = __nata_open(id, $$ACTION_CLOSURE_BOUND)`)
+            let bound = Ident::new_no_ctxt("$$ACTION_CLOSURE_BOUND".into(), DUMMY_SP);
+            let open = Stmt::Decl(Decl::Var(Box::new(VarDecl {
+                span: DUMMY_SP,
+                ctxt: SyntaxContext::empty(),
+                kind: VarDeclKind::Const,
+                declare: false,
+                decls: vec![VarDeclarator {
+                    span: DUMMY_SP,
+                    name: Pat::Array(ArrayPat {
+                        span: DUMMY_SP,
+                        elems: captured.iter().map(|i| Some(Pat::Ident(BindingIdent { id: i.clone(), type_ann: None }))).collect(),
+                        optional: false,
+                        type_ann: None,
+                    }),
+                    init: Some(Box::new(helper_call("__nata_open", &id, Expr::Ident(bound.clone())))),
+                    definite: false,
+                }],
+            })));
+            if let Some(body) = function.body.as_mut() {
+                body.stmts.insert(0, open);
+            }
+            function.params.insert(0, Param { span: DUMMY_SP, decorators: vec![], pat: Pat::Ident(BindingIdent { id: bound, type_ann: None }) });
+            self.sealed = true;
+
+            let values = Expr::Array(ArrayLit {
+                span: DUMMY_SP,
+                elems: captured.iter().map(|i| Some(ExprOrSpread { spread: None, expr: Box::new(Expr::Ident(i.clone())) })).collect(),
+            });
+            let args = vec![
+                ExprOrSpread { spread: None, expr: Box::new(Expr::Lit(Lit::Null(Null { span: DUMMY_SP }))) },
+                ExprOrSpread { spread: None, expr: Box::new(helper_call("__nata_seal", &id, values)) },
+            ];
             Expr::Call(CallExpr {
                 span: DUMMY_SP,
                 ctxt: SyntaxContext::empty(),
@@ -178,7 +220,7 @@ impl InlineHoister<'_> {
                 type_args: None,
             })
         };
-        let _ = self.rel;
+        function.is_async = true;
         self.hoisted.push((name, function, captured));
         expr
     }
@@ -349,6 +391,7 @@ pub fn register_actions(
         unresolved: SyntaxContext::empty().apply_mark(unresolved_mark),
         counter: 0,
         hoisted: Vec::new(),
+        sealed: false,
     };
     module.visit_mut_with(&mut hoister);
     for (name, function, _) in hoister.hoisted.drain(..) {
@@ -366,15 +409,28 @@ pub fn register_actions(
         return actions;
     }
 
-    let helper = "import { registerServerReference as __nata_rsr } from \"react-server-dom-webpack/server.edge\";\n\
+    let mut helper = String::from("import { registerServerReference as __nata_rsr } from \"react-server-dom-webpack/server.edge\";\n\
         function __nata_action(fn, id) {\n\
           if (typeof fn !== \"function\") return fn;\n\
           __nata_rsr(fn, id, null);\n\
           (globalThis.__NATA_ACTIONS__ ??= new Map()).set(id, fn);\n\
           return fn;\n\
-        }\n";
+        }\n");
+    if hoister.sealed {
+        // The server runtime (rsc/render.ts) seals with the server key; outside it (a test importing
+        // the module directly) the values pass through unchanged
+        helper.push_str(
+            "function __nata_seal(id, values) { const seal = globalThis.__NATA_SEAL__; return seal ? seal(id, values) : values; }\n\
+             function __nata_open(id, sealed) {\n\
+               const open = globalThis.__NATA_OPEN__;\n\
+               if (open) return open(id, sealed);\n\
+               if (Array.isArray(sealed)) return sealed;\n\
+               throw new Error(\"Server Action \" + id + \": invalid bound arguments\");\n\
+             }\n",
+        );
+    }
     let at = module.body.iter().take_while(|i| matches!(i, ModuleItem::ModuleDecl(ModuleDecl::Import(_)))).count();
-    module.body.splice(at..at, parse_items(cm, helper));
+    module.body.splice(at..at, parse_items(cm, &helper));
     for (local, id) in registrations {
         let call = format!("__nata_action(__NATA_LOCAL__, {});", serde_json::to_string(&id).unwrap());
         let mut items = parse_items(cm, &call);

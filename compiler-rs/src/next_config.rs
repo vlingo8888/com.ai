@@ -382,3 +382,103 @@ mod tests {
         assert_eq!(response_headers(&config, "/anything", "", &h), vec![("x-frame-options".to_string(), "DENY".to_string())]);
     }
 }
+
+// ---------- Server Actions: allowedOrigins, bodySizeLimit ----------
+
+/// `experimental.serverActions`
+fn server_actions(config: &Value) -> &Value {
+    &config["experimental"]["serverActions"]
+}
+
+/// `serverActions.bodySizeLimit` in bytes: a number, or `"1mb"`, `"500kb"`, `"2 MB"` (default 1 MB)
+pub fn action_body_limit(root: &Path) -> usize {
+    const DEFAULT: usize = 1024 * 1024;
+    let Some(config) = for_root(root) else { return DEFAULT };
+    parse_size(&server_actions(&config)["bodySizeLimit"]).unwrap_or(DEFAULT)
+}
+
+pub fn parse_size(value: &Value) -> Option<usize> {
+    if let Some(n) = value.as_u64() {
+        return Some(n as usize);
+    }
+    let s = value.as_str()?.trim().to_ascii_lowercase().replace(' ', "");
+    let digits = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let number: f64 = s[..digits].parse().ok()?;
+    let unit = match &s[digits..] {
+        "" | "b" => 1.0,
+        "kb" | "k" => 1024.0,
+        "mb" | "m" => 1024.0 * 1024.0,
+        "gb" | "g" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((number * unit) as usize)
+}
+
+/// `serverActions.allowedOrigins`: extra hosts (`my-proxy.com`, `*.my-domain.com`) whose pages may
+/// call this server's actions
+pub fn action_allowed_origins(root: &Path) -> Vec<String> {
+    let Some(config) = for_root(root) else { return Vec::new() };
+    server_actions(&config)["allowedOrigins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.as_str().map(|s| s.to_ascii_lowercase()))
+        .collect()
+}
+
+/// Next.js CSRF protection for Server Actions: the `Origin` of the POST must be this server's host
+/// (`X-Forwarded-Host`, else `Host`) or one of `allowedOrigins`. Requests without `Origin` (old
+/// browsers, non-browser clients) pass, like in Next.js
+pub fn action_origin_allowed(origin: Option<&str>, host: Option<&str>, allowed: &[String]) -> bool {
+    let Some(origin) = origin.filter(|o| !o.is_empty()) else { return true };
+    // `null` (sandboxed iframes, some redirects) is never a match
+    let origin_host = match origin.split_once("://") {
+        Some((_, rest)) => rest.split('/').next().unwrap_or("").to_ascii_lowercase(),
+        None => return false,
+    };
+    if host.is_some_and(|h| h.trim().eq_ignore_ascii_case(&origin_host)) {
+        return true;
+    }
+    allowed.iter().any(|pattern| host_matches(pattern, &origin_host))
+}
+
+/// `example.com`, `*.example.com` (one label), `**.example.com` (any depth); ports compare exactly
+fn host_matches(pattern: &str, host: &str) -> bool {
+    if let Some(rest) = pattern.strip_prefix("**.") {
+        return host.ends_with(&format!(".{rest}"));
+    }
+    if let Some(rest) = pattern.strip_prefix("*.") {
+        return host.strip_suffix(&format!(".{rest}")).is_some_and(|label| !label.is_empty() && !label.contains('.'));
+    }
+    pattern == host
+}
+
+#[cfg(test)]
+mod server_actions_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn body_size_limit_parses_next_formats() {
+        assert_eq!(parse_size(&json!("1mb")), Some(1024 * 1024));
+        assert_eq!(parse_size(&json!("500kb")), Some(500 * 1024));
+        assert_eq!(parse_size(&json!("2 MB")), Some(2 * 1024 * 1024));
+        assert_eq!(parse_size(&json!(4096)), Some(4096));
+        assert_eq!(parse_size(&json!("lots")), None);
+    }
+
+    #[test]
+    fn origin_must_match_host_or_allowed_origins() {
+        let allowed = vec!["proxy.example.com".to_string(), "*.my-domain.com".to_string(), "**.deep.io".to_string()];
+        assert!(action_origin_allowed(None, Some("localhost:3000"), &[]));
+        assert!(action_origin_allowed(Some("http://localhost:3000"), Some("localhost:3000"), &[]));
+        assert!(!action_origin_allowed(Some("https://evil.com"), Some("localhost:3000"), &[]));
+        assert!(!action_origin_allowed(Some("null"), Some("localhost:3000"), &[]));
+        assert!(!action_origin_allowed(Some("http://localhost:4000"), Some("localhost:3000"), &[]));
+        assert!(action_origin_allowed(Some("https://proxy.example.com"), Some("app.local"), &allowed));
+        assert!(action_origin_allowed(Some("https://a.my-domain.com"), Some("app.local"), &allowed));
+        assert!(!action_origin_allowed(Some("https://a.b.my-domain.com"), Some("app.local"), &allowed));
+        assert!(!action_origin_allowed(Some("https://my-domain.com"), Some("app.local"), &allowed));
+        assert!(action_origin_allowed(Some("https://a.b.deep.io"), Some("app.local"), &allowed));
+    }
+}

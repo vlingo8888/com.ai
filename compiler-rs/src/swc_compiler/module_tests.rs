@@ -175,9 +175,13 @@ export default async function Page({ id }: { id: string }) {
     let out = compile(&root, "app/page.tsx", Layer::Rsc);
     assert_eq!(out.actions.len(), 2, "{}", out.code);
     assert_eq!(out.actions[0].1, "$$ACTION_0");
-    assert!(out.code.contains("const save = $$ACTION_0.bind(null, prefix, id)"), "{}", out.code);
+    let id0 = action_id("app/page.tsx", "$$ACTION_0");
+    // Captured variables are sealed into one bound argument and opened by the action
+    assert!(out.code.contains(&format!("const save = $$ACTION_0.bind(null, __nata_seal(\"{id0}\", [\n        prefix,\n        id\n    ]))")), "{}", out.code);
     assert!(out.code.contains("const remove = $$ACTION_1;"), "{}", out.code);
-    assert!(out.code.contains("export async function $$ACTION_0(prefix, id, formData)"), "{}", out.code);
+    assert!(out.code.contains("export async function $$ACTION_0($$ACTION_CLOSURE_BOUND, formData)"), "{}", out.code);
+    assert!(out.code.contains(&format!("const [prefix, id] = __nata_open(\"{id0}\", $$ACTION_CLOSURE_BOUND);")), "{}", out.code);
+    assert!(out.code.contains("function __nata_seal(id, values)"), "{}", out.code);
     assert!(out.code.contains("from \"core\""), "core stays shared: {}", out.code);
     assert!(out.code.contains(&format!("__nata_action($$ACTION_0, \"{}\")", action_id("app/page.tsx", "$$ACTION_0"))), "{}", out.code);
 }

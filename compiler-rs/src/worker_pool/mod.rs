@@ -164,6 +164,25 @@ fn env_number(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
+/// A random key per server process (256 bits). `RandomState` is seeded from the OS random source;
+/// a fresh hasher per round plus the process id and time are mixed through blake3
+fn action_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut seed = blake3::Hasher::new();
+        for round in 0u64..8 {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(round);
+            seed.update(&h.finish().to_le_bytes());
+        }
+        seed.update(&std::process::id().to_le_bytes());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        seed.update(&now.as_nanos().to_le_bytes());
+        seed.finalize().to_hex().to_string()
+    })
+}
+
 /// Same environment the per-request runners received: PATH with Bun locations, project `.env*` files
 pub fn apply_runner_env(cmd: &mut Command, root: &Path) {
     // Packages from the shared store (store.rs)
@@ -200,6 +219,10 @@ pub fn apply_runner_env(cmd: &mut Command, root: &Path) {
             cmd.env(k, v);
         }
     }
+
+    // Seals the values inline Server Actions close over (rsc/render.ts); every worker of this server
+    // shares it. NEXT_SERVER_ACTIONS_ENCRYPTION_KEY, when set, takes precedence (several servers)
+    cmd.env("NATA_ACTION_KEY", action_key());
 
     cmd.env("NODE_ENV", crate::mode::node_env());
     // Set by Next.js for server code; instrumentation.ts `register()` usually checks it

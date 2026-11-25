@@ -3,7 +3,7 @@
  * store when the project has no `node_modules`, else with `bun install` as before.
  */
 
-import { existsSync, readFileSync } from "fs";
+import { existsSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { logger, colors } from "../core/logger";
 import { resolveWorkerBun } from "../core/binaries";
@@ -47,9 +47,40 @@ export interface EnsureOptions {
   quiet?: boolean;
 }
 
+/**
+ * Zalo Mini App templates (`zmp-blank-templates`) don't declare `kysely` or `pg` in `package.json`,
+ * even though server repositories import `kysely` and `core/runtime.ts` loads `pg` when
+ * `DATABASE_URL` is set (without `pg`, it silently falls back to an empty local PGlite DB).
+ */
+function ensureDbDepsDeclared(projectDir: string) {
+  const pkgPath = join(projectDir, "package.json");
+  if (!existsSync(pkgPath)) return;
+  if (!existsSync(join(projectDir, "types", "db.d.ts")) && !existsSync(join(projectDir, "schema.sql"))) return;
+  try {
+    const raw = readFileSync(pkgPath, "utf-8");
+    const pkg = JSON.parse(raw);
+    const deps = { ...(pkg.dependencies ?? {}) };
+    let changed = false;
+    if (!deps.kysely && !pkg.devDependencies?.kysely) {
+      deps.kysely = "^0.29.6";
+      changed = true;
+    }
+    if (!deps.pg && !pkg.devDependencies?.pg) {
+      deps.pg = "^8.13.1";
+      changed = true;
+    }
+    if (!changed) return;
+    pkg.dependencies = deps;
+    writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf-8");
+  } catch {
+    // Ignore malformed package.json
+  }
+}
+
 /** Installs what the project needs; never throws (the engine falls back to esm.sh for what is missing) */
 export async function ensurePackages(projectDir: string, options: EnsureOptions = {}): Promise<"store" | "node_modules"> {
   if (!existsSync(join(projectDir, "package.json"))) return usesStore(projectDir) ? "store" : "node_modules";
+  ensureDbDepsDeclared(projectDir);
   if (!usesStore(projectDir)) {
     await bunInstall(projectDir, !!options.quiet);
     return "node_modules";

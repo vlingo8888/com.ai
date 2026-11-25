@@ -183,7 +183,9 @@ function createDbInstance(): Kysely<any> {
           createIntrospector: (d) => baseDialect.createIntrospector(d),
         },
       });
-    } catch {}
+    } catch (err: any) {
+      console.error(`[core/runtime] DATABASE_URL is set but failed to load PostgreSQL driver (pg/kysely): ${err?.message ?? err}`);
+    }
   }
 
   // @pglite/core Embedded & In-Memory Database Engine

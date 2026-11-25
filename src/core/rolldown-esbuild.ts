@@ -20,6 +20,20 @@ export interface BuildError {
 
 const decoder = new TextDecoder();
 const toId = (namespace: string, path: string) => `\0${namespace}:${path}`;
+
+/**
+ * Match publisher-static-rs `is_valid_asset_name`: ASCII `[A-Za-z0-9._-]`, no leading `.`, <= 200 chars.
+ * Rolldown's default sanitizer keeps `@` (e.g. `react@19.2.7-u7VgvXxs.js`), which the publisher rejects (422).
+ */
+function sanitizeFileName(raw: string): string {
+  const clean = raw.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "_");
+  if (clean.length <= 160) return clean || "chunk";
+  const dot = clean.lastIndexOf(".");
+  if (dot > 0 && clean.length - dot <= 16) {
+    return `${clean.slice(0, 160 - (clean.length - dot))}${clean.slice(dot)}`;
+  }
+  return clean.slice(0, 160);
+}
 function fromId(id: string): { namespace: string; path: string } {
   if (!id.startsWith("\0")) return { namespace: "file", path: id };
   const colon = id.indexOf(":");
@@ -128,7 +142,8 @@ export async function createRolldownEsbuild(rolldownModule: string) {
             const bytes = typeof contents === "string" ? new TextEncoder().encode(contents) : contents;
             const ext = extname(path);
             const hash = createHash("sha256").update(bytes).digest("base64url").slice(0, 8).toUpperCase();
-            const name = `${path.slice(path.lastIndexOf("/") + 1, path.length - ext.length)}-${hash}${ext}`;
+            const base = sanitizeFileName(path.slice(path.lastIndexOf("/") + 1, path.length - ext.length));
+            const name = `${base}-${hash}${ext.toLowerCase()}`;
             assets.set(name, bytes);
             return { code: `export default ${JSON.stringify(publicPath + name)};`, moduleType: "js" };
           }
@@ -163,6 +178,7 @@ export async function createRolldownEsbuild(rolldownModule: string) {
           format: "esm",
           entryFileNames: name(options.entryNames),
           chunkFileNames: name(options.chunkNames),
+          sanitizeFileName,
           minify: !!options.minify,
           keepNames: !!options.keepNames,
           comments: options.legalComments === "none" ? false : undefined,

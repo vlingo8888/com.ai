@@ -41,9 +41,9 @@
 | Streaming SSR + `<Suspense>` | ✅ | |
 | `"use client"` / `"use server"` (file và inline) | ✅ | |
 | Server Actions: form không JS, `useActionState`, `redirect()` trong action | ✅ | |
-| Mã hoá biến closure của action inline | ❌ | Next mã hoá, com gửi nguyên → **rủi ro bảo mật** |
-| `serverActions.allowedOrigins`, kiểm tra Origin chống CSRF | ❌ | **cần trước khi chạy production** |
-| `serverActions.bodySizeLimit` | ❌ | |
+| Mã hoá biến closure của action inline | ✅ | AES-256-GCM, id action làm AAD. Khoá: `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`, không có thì sinh ngẫu nhiên mỗi tiến trình server (nhiều server phải đặt biến này) |
+| `serverActions.allowedOrigins`, kiểm tra Origin chống CSRF | ✅ | `Origin` phải khớp `X-Forwarded-Host`/`Host` hoặc `allowedOrigins` (hỗ trợ `*.`/`**.`), sai → 403. Bỏ qua với `--target zalo` |
+| `serverActions.bodySizeLimit` | ✅ | Mặc định 1 MB, vượt → 413 |
 | Gọi `modules/**` từ client | 🟡 | đi qua proxy `/_nata/rpc` riêng, không phải server reference của React |
 | `useServerInsertedHTML` | 🟡 | là hàm rỗng: CSS-in-JS (styled-components, Emotion, MUI) **không chèn được style lúc SSR** |
 | Partial Prerendering / `cacheComponents` (Next 16) | ❌ | ROADMAP P2, làm sau cùng |

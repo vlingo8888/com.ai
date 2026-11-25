@@ -3,12 +3,61 @@
 // posted by a <form> before JavaScript loaded). Results stream back to the engine chunk by chunk.
 
 import { createRequire } from "node:module";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { serialize, deserialize } from "bun:jsc";
 import { reportRequestError } from "./next/request.ts";
 
 // One import at a time for modules a request has not loaded yet (serial_import.ts)
 const importModule = (specifier: string): Promise<any> => ((globalThis as any).__nata_import ?? ((s: string) => import(s)))(specifier);
 
 const g = globalThis as any;
+
+// ---------- encrypted closures of inline Server Actions ----------
+// `$$ACTION_0.bind(null, __NATA_SEAL__(id, [a, b]))`: the values an inline action closes over travel
+// through the browser, so they are sealed (AES-256-GCM, the action id as additional data) and the
+// action opens them before running. A client cannot read or change them, or move them to another
+// action. Key: NEXT_SERVER_ACTIONS_ENCRYPTION_KEY (set it when several servers share traffic), else
+// the one the engine generates per server process (NATA_ACTION_KEY).
+
+const SEALED = "nata1:";
+let actionKey: Buffer | undefined;
+function sealKey(): Buffer {
+  if (actionKey) return actionKey;
+  const secret = process.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY || process.env.NATA_ACTION_KEY;
+  if (!secret) throw new Error("Server Actions: no encryption key (NEXT_SERVER_ACTIONS_ENCRYPTION_KEY) for the values an inline action closes over");
+  return (actionKey = createHash("sha256").update(secret).digest());
+}
+
+export function sealBound(id: string, values: unknown[]): string {
+  let plain: Buffer;
+  try {
+    plain = Buffer.from(serialize(values) as unknown as ArrayBuffer);
+  } catch (error) {
+    throw new Error(`Server Action ${id}: a value the inline action closes over cannot be serialized (${(error as Error).message}). Pass it as an argument instead.`);
+  }
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", sealKey(), iv);
+  cipher.setAAD(Buffer.from(id));
+  const data = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return SEALED + Buffer.concat([iv, cipher.getAuthTag(), data]).toString("base64");
+}
+
+export function openBound(id: string, sealed: unknown): unknown[] {
+  if (typeof sealed !== "string" || !sealed.startsWith(SEALED)) throw new Error(`Server Action ${id}: invalid bound arguments`);
+  try {
+    const raw = Buffer.from(sealed.slice(SEALED.length), "base64");
+    const decipher = createDecipheriv("aes-256-gcm", sealKey(), raw.subarray(0, 12));
+    decipher.setAAD(Buffer.from(id));
+    decipher.setAuthTag(raw.subarray(12, 28));
+    const plain = Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]);
+    return deserialize(plain) as unknown[];
+  } catch {
+    throw new Error(`Server Action ${id}: bound arguments could not be decrypted (tampered, or the server key changed; reload the page)`);
+  }
+}
+
+g.__NATA_SEAL__ = sealBound;
+g.__NATA_OPEN__ = openBound;
 
 // The SSR runtime (rsc_ssr.ts) is loaded in the `ssr:` layer, through the engine like the client
 // components it renders, so it gets the same React (the framework's own, see framework_react.rs)

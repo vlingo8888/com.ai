@@ -24,6 +24,31 @@
       "expectText": "Hello, Zalo (ran on the server)"
     },
     {
+      "name": "values an inline Server Action closes over are not readable in the page",
+      "path": "/",
+      "notInHtml": [
+        "closure-secret-value"
+      ]
+    },
+    {
+      "name": "inline Server Action opens its sealed closure on the server",
+      "path": "/",
+      "click": "#inline",
+      "expectText": "inline action saw 20 chars"
+    },
+    {
+      "name": "Server Action POST from another origin is refused (CSRF)",
+      "path": "/",
+      "api": {
+        "method": "POST",
+        "body": "x",
+        "status": 403,
+        "requestHeaders": {
+          "origin": "https://evil.example"
+        }
+      }
+    },
+    {
       "name": "\"use server\" code never reaches the browser",
       "path": "/_bundle/app/actions.ts",
       "notInHtml": [

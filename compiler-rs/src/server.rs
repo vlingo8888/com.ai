@@ -1758,14 +1758,20 @@ async fn image_module_handler(State(state): State<AppState>, Path(path): Path<St
 
 /// What a page request asks the React Server Components pipeline for: the document, the Flight
 /// payload (`RSC: 1`, client navigations) or a Server Action (POST)
+///
+/// A Server Action POST is refused first when its `Origin` is not this server (CSRF, 403) or its body
+/// exceeds `serverActions.bodySizeLimit` (413). Zalo Mini Apps call from Zalo's own origin, so
+/// `--target zalo` skips the origin check
 async fn rsc_page_request<'a>(
+    root: &std::path::Path,
+    target: &str,
     req: axum::extract::Request,
     path: &'a str,
     query: &'a str,
     route: Option<&'a crate::router::types::RouteEntry>,
     params: std::collections::HashMap<String, String>,
     not_found_segments: Vec<crate::router::types::SegmentFiles>,
-) -> crate::rsc::PageRequest<'a> {
+) -> Result<crate::rsc::PageRequest<'a>, axum::response::Response> {
     let headers = req.headers().clone();
     let header_str = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
     let router_state = header_str("nata-router-state")
@@ -1773,8 +1779,22 @@ async fn rsc_page_request<'a>(
         .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
         .unwrap_or_default();
     let mode = if req.method() == axum::http::Method::POST {
+        let host = header_str("x-forwarded-host").or_else(|| header_str("host"));
+        let allowed = crate::next_config::action_allowed_origins(root);
+        if target != "zalo" && !crate::next_config::action_origin_allowed(header_str("origin").as_deref(), host.as_deref(), &allowed) {
+            let origin = header_str("origin").unwrap_or_default();
+            crate::term::warn_once(
+                &format!("action-origin:{origin}"),
+                &format!("Server Action refused: Origin {origin} does not match the host {}. Add it to experimental.serverActions.allowedOrigins in next.config if it is trusted.", host.unwrap_or_default()),
+            );
+            return Err((StatusCode::FORBIDDEN, "Invalid Server Actions request.").into_response());
+        }
+        let limit = crate::next_config::action_body_limit(root);
         let content_type = header_str("content-type").unwrap_or_default();
-        let body = axum::body::to_bytes(req.into_body(), 50 * 1024 * 1024).await.unwrap_or_default().to_vec();
+        let Ok(body) = axum::body::to_bytes(req.into_body(), limit).await else {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, format!("Body exceeded the Server Actions limit of {limit} bytes (serverActions.bodySizeLimit in next.config).")).into_response());
+        };
+        let body = body.to_vec();
         crate::rsc::Mode::Action { id: header_str("next-action"), content_type, body }
     } else if header_str("rsc").as_deref() == Some("1") {
         crate::rsc::Mode::Flight
@@ -1785,7 +1805,7 @@ async fn rsc_page_request<'a>(
         .iter()
         .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_lowercase(), v.to_string())))
         .collect();
-    crate::rsc::PageRequest {
+    Ok(crate::rsc::PageRequest {
         pathname: path,
         query,
         route,
@@ -1796,7 +1816,7 @@ async fn rsc_page_request<'a>(
         mode,
         not_found_segments,
         navigated_from: None,
-    }
+    })
 }
 
 /// Page, route handler and static file requests: the middleware first (it may respond, rewrite or
@@ -2065,7 +2085,10 @@ async fn route_request(state: AppState, req: axum::extract::Request) -> impl Int
                     let (from_route, from_params) = router_guard.match_route(from.split('?').next().unwrap_or("/"))?;
                     Some((from.clone(), from_route.clone(), from_params))
                 });
-            let mut page_req = rsc_page_request(req, &path, &query, Some(&route), params, Vec::new()).await;
+            let mut page_req = match rsc_page_request(&state.root_dir, &state.target, req, &path, &query, Some(&route), params, Vec::new()).await {
+                Ok(page_req) => page_req,
+                Err(refused) => return refused,
+            };
             page_req.navigated_from = navigated_from;
             return crate::rsc::handle(&state.root_dir, &state.target, &stylesheet_tags, page_req).await;
         }
@@ -2200,7 +2223,10 @@ async fn route_request(state: AppState, req: axum::extract::Request) -> impl Int
         drop(router_guard);
         let stylesheet_tags = crate::css_compiler::stylesheet::project_head_tags(&state.root_dir).await;
         let query = req.uri().query().unwrap_or("").to_string();
-        let page_req = rsc_page_request(req, &path, &query, None, Default::default(), root_segment).await;
+        let page_req = match rsc_page_request(&state.root_dir, &state.target, req, &path, &query, None, Default::default(), root_segment).await {
+            Ok(page_req) => page_req,
+            Err(refused) => return refused,
+        };
         return crate::rsc::handle(&state.root_dir, &state.target, &stylesheet_tags, page_req).await;
     }
 
