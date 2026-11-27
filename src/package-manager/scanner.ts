@@ -114,6 +114,8 @@ export function scanFilesForDependencies(
   const discovered = new Set<string>();
 
   for (const file of files) {
+    // Only JavaScript / TypeScript imports are npm packages (a Dart `import 'x.dart'` is not)
+    if (!/\.(m|c)?(j|t)sx?$/i.test(file.path)) continue;
     let content = file.content;
     if (content === undefined && projectDir) {
       try {
