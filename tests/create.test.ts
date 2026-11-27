@@ -57,7 +57,7 @@ describe("Command: com create (Next.js Clean Architecture with PGlite)", () => {
     expect(existsSync(join(TEST_PROJECT_DIR, "schema.sql"))).toBe(true);
     expect(existsSync(join(TEST_PROJECT_DIR, "types", "db.d.ts"))).toBe(true);
     expect(existsSync(join(TEST_PROJECT_DIR, "AGENTS.md"))).toBe(true);
-    expect(existsSync(join(TEST_PROJECT_DIR, ".antigravityrules"))).toBe(true);
+    expect(existsSync(join(TEST_PROJECT_DIR, ".antigravityrules"))).toBe(false);
     expect(existsSync(join(TEST_PROJECT_DIR, ".nata", "core.ts"))).toBe(true);
     expect(existsSync(join(TEST_PROJECT_DIR, "app", "layout.tsx"))).toBe(true);
     expect(existsSync(join(TEST_PROJECT_DIR, "app", "page.tsx"))).toBe(true);

@@ -134,15 +134,54 @@ export function ensureDecompressionStream() {
   };
 }
 
+/** Where the builder reads its runtime files (app.tsx, next/*…) into the build */
+const RUNTIME_LOAD = "for (const [name, content] of Object.entries(RUNTIME)) vfs.set(RT + name, content);";
+
+export interface StaticBuildOptions {
+  /**
+   * Changes a runtime file for this build only (the Zalo Mini App package routes in memory); the
+   * publisher's builder and the web publish stay as they are. Resolves with the source to build.
+   */
+  patchRuntime?: (name: string, source: string) => string;
+}
+
+/** A copy of the builder that passes each runtime file through `globalThis.__COM_RUNTIME_PATCH__`. */
+function patchableBuilder(builderPath: string): string {
+  const source = readFileSync(builderPath, "utf-8");
+  if (!source.includes(RUNTIME_LOAD)) throw new Error("The publisher's builder changed: update `com` to package this app");
+  const patched = `${builderPath.replace(/\.m?js$/, "")}.patchable.mjs`;
+  if (!existsSync(patched)) {
+    const tmp = `${patched}.${process.pid}.tmp`;
+    writeFileSync(
+      tmp,
+      source.replace(
+        RUNTIME_LOAD,
+        () => "for (const [name, content] of Object.entries(RUNTIME)) vfs.set(RT + name, globalThis.__COM_RUNTIME_PATCH__ ? globalThis.__COM_RUNTIME_PATCH__(name, content) : content);"
+      )
+    );
+    renameSync(tmp, patched);
+  }
+  return patched;
+}
+
 /**
  * Builds the prepared app here. Resolves with the payload to POST back to the publisher:
  * `{ ok: true, … }`, or `{ ok: false, errors }` for build errors.
  */
-export async function buildStaticApp(prepared: StaticPrepared, onStage: (stage: StaticPublishStage) => void): Promise<any> {
+export async function buildStaticApp(
+  prepared: StaticPrepared,
+  onStage: (stage: StaticPublishStage) => void,
+  options: StaticBuildOptions = {}
+): Promise<any> {
   ensureDecompressionStream();
-  const builderPath = await cached(prepared.builderUrl, `builder/${prepared.builderUrl.split("/").pop()}`);
-  const { buildApp } = await import(builderPath);
+  const downloaded = await cached(prepared.builderUrl, `builder/${prepared.builderUrl.split("/").pop()}`);
+  const { buildApp } = await import(options.patchRuntime ? patchableBuilder(downloaded) : downloaded);
   onStage("compiler");
   const esbuild = await createRolldownEsbuild(await rolldownModule());
-  return buildApp(prepared, { esbuild, compileTailwind, tarballCache, onProgress: onStage });
+  (globalThis as any).__COM_RUNTIME_PATCH__ = options.patchRuntime;
+  try {
+    return await buildApp(prepared, { esbuild, compileTailwind, tarballCache, onProgress: onStage });
+  } finally {
+    delete (globalThis as any).__COM_RUNTIME_PATCH__;
+  }
 }

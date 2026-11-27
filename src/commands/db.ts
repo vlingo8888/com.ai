@@ -1149,40 +1149,13 @@ export async function introspectAndGenerateSchema(
   const sqlContent = generateSqlDdl(schema);
   await Bun.write(schemaPath, sqlContent);
 
-  // 3. Update .agents/rules, .agent/rules, .antigravityrules & AGENTS.md
-  const agentsDir = join(projectDir, ".agents", "rules");
-  const agentLegacyDir = join(projectDir, ".agent", "rules");
-  const agentsRulePath = join(agentsDir, "architecture.md");
-  const agentLegacyRulePath = join(agentLegacyDir, "architecture.md");
-  const antigravityRulesPath = join(projectDir, ".antigravityrules");
-  const agentsGuidePath = join(projectDir, "AGENTS.md");
-
-  let agentsContent = existsSync(agentsRulePath)
-    ? readFileSync(agentsRulePath, "utf-8")
-    : (existsSync(antigravityRulesPath)
-      ? readFileSync(antigravityRulesPath, "utf-8")
-      : (existsSync(agentsGuidePath) ? readFileSync(agentsGuidePath, "utf-8") : ""));
-
-  if (!agentsContent || !agentsContent.includes("CRITICAL INVIOLABLE MANDATES") || !agentsContent.includes("@pglite/core")) {
-    const { generateAgentsGuide } = await import("../templates/ai_guidelines");
-    const { getLocalViewConfig } = await import("../core/config");
-    const localView = getLocalViewConfig(projectDir);
-    const projectName = localView?.name || projectDir.split("/").filter(Boolean).pop() || "com-project";
-    const viewId = localView?.viewId || 1;
-    agentsContent = generateAgentsGuide(projectName, viewId);
-  }
-  const updatedAgents = updateAgentsMarkdown(agentsContent, schema);
-
-  try {
-    const { mkdirSync } = await import("fs");
-    if (!existsSync(agentsDir)) mkdirSync(agentsDir, { recursive: true });
-    if (!existsSync(agentLegacyDir)) mkdirSync(agentLegacyDir, { recursive: true });
-    await Bun.write(agentsRulePath, updatedAgents);
-    await Bun.write(agentLegacyRulePath, updatedAgents);
-  } catch {}
-
-  await Bun.write(antigravityRulesPath, updatedAgents);
-  await Bun.write(agentsGuidePath, updatedAgents);
+  // 3. AGENTS.md: the guide for AI coding assistants, with the schema overview (web apps)
+  const { currentAgentsGuide, writeAgentsGuide } = await import("../templates/ai_guidelines");
+  const { getLocalViewConfig } = await import("../core/config");
+  const localView = getLocalViewConfig(projectDir);
+  const projectName = localView?.name || projectDir.split("/").filter(Boolean).pop() || "com-project";
+  const guide = currentAgentsGuide(projectDir, projectName, localView?.viewId || 1);
+  await writeAgentsGuide(projectDir, updateAgentsMarkdown(guide.content, schema));
 
   return {
     tableCount: schema.tables.length,

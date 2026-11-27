@@ -60,8 +60,16 @@ function translateError(error: any): BuildError[] {
     const missing = /"([^"]+)" is not exported by "([^"]+)"/.exec(message);
     if (e?.code === "MISSING_EXPORT" || missing) {
       const name = e?.binding ?? missing?.[1];
-      const file = fromId(String(e?.exporter ?? missing?.[2] ?? "")).path;
-      return { text: `No matching export in "${file}" for import "${name}"` };
+      // esbuild names a file as "<namespace>:<path>" (the builder tells app files from npm packages by it)
+      const named = (id: unknown) => {
+        const { namespace, path } = fromId(String(id ?? ""));
+        return namespace === "file" ? path : `${namespace}:${path}`;
+      };
+      const importer = e?.importer ?? e?.id ?? e?.loc?.file;
+      return {
+        text: `No matching export in "${named(e?.exporter ?? missing?.[2])}" for import "${name}"`,
+        location: importer ? { file: named(importer), line: e?.loc?.line } : undefined,
+      };
     }
     const id = e?.id ? fromId(e.id).path : e?.loc?.file;
     return { text: message.split("\n")[0], location: id ? { file: id, line: e?.loc?.line } : undefined };

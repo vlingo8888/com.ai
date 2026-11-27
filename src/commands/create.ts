@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync } from "fs";
 import { join, resolve, relative, dirname } from "path";
 import { logger, colors } from "../core/logger";
 import { ensureRuntimeEnvironment } from "../core/runtime";
-import { generateAgentsGuide } from "../templates/ai_guidelines";
+import { generateAgentsGuide, writeAgentsGuide } from "../templates/ai_guidelines";
 import { saveLocalViewConfig } from "../core/config";
 
 export interface CreateProjectOptions {
@@ -1216,7 +1216,7 @@ com build
 ---
 
 ## 📖 Hướng Dẫn AI Coding Assistant
-Xem tệp [AGENTS.md](./AGENTS.md) và [.antigravityrules](./.antigravityrules) để AI coding assistants (Antigravity / Cursor / Copilot) tuân thủ đúng nguyên tắc kiến trúc của dự án.
+Xem tệp [AGENTS.md](./AGENTS.md) để AI coding assistants (Claude / Antigravity / Cursor / Copilot) tuân thủ đúng nguyên tắc kiến trúc của dự án.
 `,
     },
   ];
@@ -1336,17 +1336,8 @@ export async function createProject(
     totalBytes += Buffer.byteLength(file.content, "utf-8");
   }
 
-  // Generate AGENTS.md, .antigravityrules & .agents/rules/architecture.md
-  const agentsGuideContent = generateAgentsGuide(projectName, 1);
-  const agentsDir = join(targetDir, ".agents", "rules");
-  const agentLegacyDir = join(targetDir, ".agent", "rules");
-  if (!existsSync(agentsDir)) mkdirSync(agentsDir, { recursive: true });
-  if (!existsSync(agentLegacyDir)) mkdirSync(agentLegacyDir, { recursive: true });
-  
-  await Bun.write(join(agentsDir, "architecture.md"), agentsGuideContent);
-  await Bun.write(join(agentLegacyDir, "architecture.md"), agentsGuideContent);
-  await Bun.write(join(targetDir, ".antigravityrules"), agentsGuideContent);
-  await Bun.write(join(targetDir, "AGENTS.md"), agentsGuideContent);
+  // AGENTS.md: the guide for AI coding assistants
+  await writeAgentsGuide(targetDir, generateAgentsGuide(projectName, 1));
 
   // Setup local runtime environment (.nata/core.ts & node_modules/core)
   ensureRuntimeEnvironment(targetDir);

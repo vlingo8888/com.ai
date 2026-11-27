@@ -324,6 +324,9 @@ async function main() {
       let target: "web" | "zalo" | undefined;
       let outDir: string | undefined;
       let standaloneOut: string | undefined;
+      let buildView: string | undefined;
+      let buildApi: string | undefined;
+      let buildToken: string | undefined;
       for (let i = 1; i < args.length; i++) {
         if (args[i] === "--dir" && args[i + 1]) {
           dir = args[++i];
@@ -334,11 +337,17 @@ async function main() {
           outDir = args[++i];
         } else if (args[i] === "--standalone-out" && args[i + 1]) {
           standaloneOut = args[++i];
+        } else if ((args[i] === "--view" || args[i] === "-v") && args[i + 1]) {
+          buildView = args[++i];
+        } else if (args[i] === "--api" && args[i + 1]) {
+          buildApi = args[++i];
+        } else if (args[i] === "--token" && args[i + 1]) {
+          buildToken = args[++i];
         }
       }
       const bundleCom = args.includes("--bundle-com");
       const standalone = args.includes("--standalone") || bundleCom || !!standaloneOut;
-      await (await import("../src/commands/build")).buildCommand({ dir, target, outDir, standalone, standaloneOut, bundleCom });
+      await (await import("../src/commands/build")).buildCommand({ dir, target, outDir, standalone, standaloneOut, bundleCom, viewId: buildView, api: buildApi, token: buildToken });
       break;
     }
 

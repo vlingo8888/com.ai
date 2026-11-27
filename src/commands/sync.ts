@@ -3,7 +3,7 @@ import { basename, join, resolve, relative } from "path";
 import { logger, colors } from "../core/logger";
 import { findDatabaseUrl, introspectAndGenerateSchema } from "./db";
 import { getLocalViewConfig, saveLocalViewConfig } from "../core/config";
-import { generateAgentsGuide } from "../templates/ai_guidelines";
+import { currentAgentsGuide, writeAgentsGuide } from "../templates/ai_guidelines";
 import { scanFilesForDependencies, createPackageManifest, createTsConfigManifest } from "../package-manager";
 import { ensureRuntimeEnvironment } from "../core/runtime";
 
@@ -131,26 +131,9 @@ export async function syncCommand(options: SyncOptions = {}): Promise<SyncResult
     }
   }
 
-  // 2. Ensure .agents/rules, .agent/rules, .antigravityrules & AGENTS.md exist & are up to date with full guidelines
-  const agentsDir = join(projectDir, ".agents", "rules");
-  const agentLegacyDir = join(projectDir, ".agent", "rules");
-  const agentsRulePath = join(agentsDir, "architecture.md");
-  const agentLegacyRulePath = join(agentLegacyDir, "architecture.md");
-  const antigravityRulesPath = join(projectDir, ".antigravityrules");
-  const agentsPath = join(projectDir, "AGENTS.md");
-
-  let currentAgents = existsSync(agentsRulePath)
-    ? readFileSync(agentsRulePath, "utf-8")
-    : (existsSync(antigravityRulesPath)
-      ? readFileSync(antigravityRulesPath, "utf-8")
-      : (existsSync(agentsPath) ? readFileSync(agentsPath, "utf-8") : ""));
-
-  if (!currentAgents || !currentAgents.includes("CRITICAL INVIOLABLE MANDATES") || !currentAgents.includes("@pglite/core")) {
-    const fullTemplate = generateAgentsGuide(projectName, viewId || 1);
-    currentAgents = fullTemplate;
-  }
-
-  // Inject or update live database schema into AI rules if DB was synced
+  // 2. AGENTS.md: the one guide for AI coding assistants, with the live database schema when it was synced
+  const guide = currentAgentsGuide(projectDir, projectName, viewId || 1);
+  let currentAgents = guide.content;
   if (dbUrl && dbSynced) {
     try {
       const { introspectPostgres, updateAgentsMarkdown } = await import("./db");
@@ -158,32 +141,7 @@ export async function syncCommand(options: SyncOptions = {}): Promise<SyncResult
       currentAgents = updateAgentsMarkdown(currentAgents, schema);
     } catch {}
   }
-
-  // Primary Antigravity native workspace rules (.agents/rules & .agent/rules)
-  try {
-    if (!existsSync(agentsDir)) mkdirSync(agentsDir, { recursive: true });
-    if (!existsSync(agentLegacyDir)) mkdirSync(agentLegacyDir, { recursive: true });
-    await Bun.write(agentsRulePath, currentAgents);
-    await Bun.write(agentLegacyRulePath, currentAgents);
-  } catch {}
-
-  await Bun.write(antigravityRulesPath, currentAgents);
-  await Bun.write(agentsPath, currentAgents);
-
-  // Mirror guidelines to standard files for other AI editors (Claude, Cursor, Copilot)
-  try {
-    const claudePath = join(projectDir, "CLAUDE.md");
-    const cursorRulesPath = join(projectDir, ".cursorrules");
-    const githubDir = join(projectDir, ".github");
-    const copilotPath = join(githubDir, "copilot-instructions.md");
-
-    await Bun.write(claudePath, currentAgents);
-    await Bun.write(cursorRulesPath, currentAgents);
-    if (!existsSync(githubDir)) {
-      mkdirSync(githubDir, { recursive: true });
-    }
-    await Bun.write(copilotPath, currentAgents);
-  } catch {}
+  const agentsPath = await writeAgentsGuide(projectDir, currentAgents);
 
   // 3. Scan & Sync Dependencies (package.json & tsconfig.json)
   const scanResult = scanFilesForDependencies(scannedFiles, projectDir);

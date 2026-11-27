@@ -7,6 +7,12 @@ import { prerenderPayloads } from "../zalominiapp/prerender";
 import { execReplace } from "../core/exec";
 import { ensurePackages } from "../store/ensure";
 import { configWantsStandalone, createStandalone } from "./standalone";
+import { NataApiClient } from "../core/api";
+import { getLocalViewConfig } from "../core/config";
+import { studioEvent } from "../core/studio";
+import { buildStaticApp, STAGE_PERCENT, type StaticPublishStage } from "../core/static-build";
+import { writeZaloPackage, zaloRuntimePatch } from "../zalominiapp/static-package";
+import { collectProjectFiles } from "./save";
 
 function formatBytes(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
@@ -42,6 +48,43 @@ export interface BuildOptions {
   standaloneOut?: string;
   /** Copy the `com` executable and the engine into the standalone folder */
   bundleCom?: boolean;
+  /** Zalo: the cloud app this project belongs to (default: `.nata/view.json`), its API and token */
+  viewId?: number | string;
+  api?: string;
+  token?: string;
+}
+
+/**
+ * The Zalo Mini App package of a project linked to a cloud app: the same build as `com publish`
+ * (static-build.ts), from the files on this machine, written to `outputDir` instead of uploaded.
+ * The server only tells which builder and package versions to use; nothing is published.
+ */
+async function buildZaloStatic(
+  projectDir: string,
+  outputDir: string,
+  view: { viewId: number; apiUrl?: string; token?: string; name?: string },
+  onStage: (stage: StaticPublishStage) => void
+) {
+  const client = new NataApiClient(view.apiUrl, view.token);
+  onStage("prepare");
+  const prepared = await client.prepareStaticPublish(view.viewId);
+  const local = collectProjectFiles(projectDir, projectDir, [], true).map((f) => ({ path: f.path, content: f.content }));
+  // Files the app imports are loaded from the package's own folder (the bootstrap sets <base>)
+  const payload = await buildStaticApp({ ...prepared, ...(local.length > 0 ? { files: local } : {}), publicPath: "./" }, onStage, {
+    patchRuntime: zaloRuntimePatch,
+  });
+  if (!payload.ok) {
+    const errors = (payload.errors ?? []).slice(0, 10).map((e: any) => (e.file ? `${e.file}:${e.line}: ${e.text}` : e.text));
+    throw new Error(`Build failed:\n${errors.join("\n")}`);
+  }
+  onStage("package");
+  const written = writeZaloPackage(projectDir, outputDir, payload, {
+    viewId: view.viewId,
+    apiBase: `${client.baseUrl}/api/client`,
+    title: view.name,
+  });
+  onStage("done");
+  return { ...written, warnings: (payload.missingImports ?? []) as string[] };
 }
 
 export async function buildCommand(options: BuildOptions = {}) {
@@ -65,7 +108,29 @@ export async function buildCommand(options: BuildOptions = {}) {
       mkdirSync(outputDir, { recursive: true });
     }
 
-    if (isZmp) {
+    const localView = isZmp ? getLocalViewConfig(projectDir) : null;
+    const viewIdArg = options.viewId ?? localView?.viewId;
+    const viewId = typeof viewIdArg === "string" ? parseInt(viewIdArg.replace(/^view_/, ""), 10) : viewIdArg;
+    if (isZmp && viewId && !isNaN(viewId)) {
+      const result = await buildZaloStatic(
+        projectDir,
+        outputDir,
+        { viewId, apiUrl: options.api || localView?.apiUrl, token: options.token, name: localView?.name },
+        (stage) => {
+          studioEvent({ type: "publish-progress", stage, percent: STAGE_PERCENT[stage] });
+          spinner.update(`Packaging Zalo Mini App ${colors.bold}${STAGE_PERCENT[stage]}%${colors.reset}`);
+        }
+      );
+      spinner.stop(true, "Zalo Mini App packaged successfully");
+      logger.card("ZALO MINI APP BUILD COMPLETE", [
+        { label: "Target", value: "📱 Zalo Mini App (static bundle)", color: colors.bold + colors.cyan },
+        { label: "Output Directory", value: outputDir, color: colors.green },
+        { label: "Files", value: `${result.files} (${formatBytes(result.bytes)})`, color: colors.sky },
+        { label: "Deploy Command", value: `zmp deploy --existing --outputDir ${relative(process.cwd(), outputDir) || "."}`, color: colors.yellow },
+      ]);
+      for (const warning of result.warnings.slice(0, 10)) logger.warn(warning);
+    } else if (isZmp) {
+      // Not linked to a cloud app: only the shell (the app's code is served by `com dev`)
       // 1. Ensure app-config.json exists
       const configSrc = join(projectDir, "app-config.json");
       const configDest = join(outputDir, "app-config.json");

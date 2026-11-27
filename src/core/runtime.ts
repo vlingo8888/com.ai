@@ -184,7 +184,7 @@ function createDbInstance(): Kysely<any> {
         },
       });
     } catch (err: any) {
-      console.error(`[core/runtime] DATABASE_URL is set but failed to load PostgreSQL driver (pg/kysely): ${err?.message ?? err}`);
+      console.error(\`[core/runtime] DATABASE_URL is set but failed to load PostgreSQL driver (pg/kysely): \${err?.message ?? err}\`);
     }
   }
 

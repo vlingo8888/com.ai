@@ -1,3 +1,6 @@
+import { existsSync, readFileSync, rmSync, rmdirSync } from "fs";
+import { join } from "path";
+
 /**
  * Generates AGENTS.md documentation for AI coding assistants (Antigravity, Cursor, Copilot, Claude)
  * explaining the project architecture, `core` package, `modules` backend domain structure,
@@ -489,5 +492,219 @@ com test --bail
 6. **Testing Mandate**: Whenever you create or modify a module, use-case, action, or hook, ALWAYS write corresponding test cases and verify with \`com test\`.
 7. **Hydration Safety**: Guard browser-only APIs (\`window\`, \`document\`, \`localStorage\`) inside \`useEffect\` or \`typeof window !== "undefined"\` checks.
 8. **Tailwind CSS**: Use Tailwind utility classes and CSS variables defined in \`app/globals.css\` (\`bg-background\`, \`text-foreground\`, \`bg-card\`, etc.).
+`;
+}
+
+// ─── Where the guide lives ───────────────────────────────────────────────────
+
+const WEB_GUIDE_TITLE = "# Clean Architecture & AI Coding Guidelines";
+const FLUTTER_GUIDE_TITLE = "# Flutter App: Architecture & AI Coding Guidelines";
+
+/** Copies of the guide older versions of `com` wrote next to AGENTS.md */
+const LEGACY_GUIDE_FILES = [
+  ".antigravityrules",
+  ".agents/rules/architecture.md",
+  ".agent/rules/architecture.md",
+  ".cursorrules",
+  ".github/copilot-instructions.md",
+];
+const LEGACY_GUIDE_DIRS = [".agents/rules", ".agents", ".agent/rules", ".agent", ".github"];
+
+const isGeneratedGuide = (content: string) => content.startsWith(WEB_GUIDE_TITLE) || content.startsWith(FLUTTER_GUIDE_TITLE);
+
+/** A Flutter app (mobile view): `pubspec.yaml` and `lib/main.dart` */
+export function isFlutterProject(projectDir: string): boolean {
+  return existsSync(join(projectDir, "pubspec.yaml")) && existsSync(join(projectDir, "lib", "main.dart"));
+}
+
+/**
+ * The project's guide for AI coding assistants: AGENTS.md when it is a current one, a fresh one otherwise.
+ * `flutter` tells the caller not to add the database schema section (Flutter apps have no `core`).
+ */
+export function currentAgentsGuide(projectDir: string, projectName: string, viewId: number | string): { content: string; flutter: boolean } {
+  const read = (rel: string) => (existsSync(join(projectDir, rel)) ? readFileSync(join(projectDir, rel), "utf-8") : "");
+  const existing = read("AGENTS.md") || LEGACY_GUIDE_FILES.map(read).find(Boolean) || "";
+  if (isFlutterProject(projectDir)) {
+    return { content: existing.startsWith(FLUTTER_GUIDE_TITLE) ? existing : generateFlutterAgentsGuide(projectName, viewId), flutter: true };
+  }
+  const current = existing.includes("CRITICAL INVIOLABLE MANDATES") && existing.includes("@pglite/core");
+  return { content: current ? existing : generateAgentsGuide(projectName, viewId), flutter: false };
+}
+
+/**
+ * Writes the guide to AGENTS.md, the one file every coding assistant reads (Claude Code through
+ * a CLAUDE.md that points to it). Removes the copies older versions of `com` generated.
+ */
+export async function writeAgentsGuide(projectDir: string, content: string): Promise<string> {
+  const agentsPath = join(projectDir, "AGENTS.md");
+  await Bun.write(agentsPath, content);
+
+  for (const rel of LEGACY_GUIDE_FILES) {
+    const file = join(projectDir, rel);
+    try {
+      if (existsSync(file) && isGeneratedGuide(readFileSync(file, "utf-8"))) rmSync(file);
+    } catch {}
+  }
+  for (const rel of LEGACY_GUIDE_DIRS) {
+    try {
+      rmdirSync(join(projectDir, rel)); // only when empty
+    } catch {}
+  }
+
+  const claudePath = join(projectDir, "CLAUDE.md");
+  try {
+    if (!existsSync(claudePath) || isGeneratedGuide(readFileSync(claudePath, "utf-8"))) await Bun.write(claudePath, "@AGENTS.md\n");
+  } catch {}
+  return agentsPath;
+}
+
+/**
+ * AGENTS.md of a mobile view: a Flutter UI in `lib/` (COM Studio compiles it inside its preview) and
+ * a TypeScript backend in `modules/`, the same backend a web app has, called over HTTP.
+ */
+export function generateFlutterAgentsGuide(viewName: string, viewId: number | string): string {
+  return `${FLUTTER_GUIDE_TITLE}
+
+> **Project:** ${viewName} (View #${viewId})
+> **Stack:** Flutter UI (Dart, \`lib/\`) + Com.AI.VN backend (TypeScript, \`modules/\`)
+
+---
+
+## 0. Rules for AI agents (read first)
+
+1. **Two parts, two languages.** The UI is Flutter in \`lib/\`. The backend is TypeScript in \`modules/\` and runs on the server. Dart code never touches the database; TypeScript code never renders UI. Do not add React pages (\`app/page.tsx\`, \`features/\`, \`components/\`).
+2. **Backend: always \`core\`.** \`import { db, sql, HttpError } from "core"\`. Never install or instantiate \`pg\`, \`postgres\`, \`prisma\`, \`drizzle\` or any other database client.
+3. **The app reaches the backend through one door:** \`app/api/rpc/route.ts\`. A backend function exists for the app only when its module is listed there. From Dart, call it with \`callBackend('<module>', '<function>', [args])\` (\`lib/backend/backend.dart\`).
+4. **Never hard-code the backend address.** It lives in \`lib/backend/backend_url.dart\`; COM Studio replaces it with the local \`com dev\` server while previewing.
+5. **What the Flutter preview cannot run:**
+   - Flutter plugins with native code (camera, geolocator, shared_preferences, firebase_*, …). Pure-Dart packages from pub.dev are fine; add them to \`pubspec.yaml\`.
+   - Bundled assets (\`assets:\` / \`fonts:\` in \`pubspec.yaml\`). Use \`Image.network\`, \`Icons.*\` and the default fonts.
+   - \`dart:io\`, \`dart:ffi\`, isolates and code generation (\`build_runner\`, \`*.g.dart\`, freezed, json_serializable). Write \`fromJson\` / \`toJson\` by hand.
+6. **No \`flutter run\`, no Flutter SDK on this machine.** COM Studio compiles \`pubspec.yaml\` and \`lib/**/*.dart\` inside its preview and hot reloads on save. Keep \`lib/main.dart\` as the entry with \`void main()\`.
+7. **Types:** \`types/db.d.ts\` and \`schema.sql\` have the exact tables and columns. Never edit them by hand.
+
+---
+
+## 1. Folder structure
+
+\`\`\`
+modules/<domain>/                    BACKEND (TypeScript, server): business logic and database
+  index.ts                           the module's public functions (what the app may call)
+  domain/<entity>.entity.ts          types and DTOs
+  use-cases/<verb>-<noun>.use-case.ts        one exported async function each
+  use-cases/<name>.use-case.test.ts  tests next to the code (\`com test\`)
+app/api/rpc/route.ts                 the door: modules the app may call
+schema.sql, types/db.d.ts            generated from the database
+migrations/                          schema changes
+
+pubspec.yaml                         FLUTTER UI (Dart)
+lib/
+  main.dart                          entry: runApp(const App())
+  app.dart                           MaterialApp: theme, home, routes
+  backend/backend.dart               callBackend(module, fn, args)
+  backend/backend_url.dart           backend address (set by COM Studio in preview)
+  features/<feature>/
+    <feature>.dart                   barrel
+    data/<feature>_api.dart          Dart models + one function per backend call
+    ui/<feature>_page.dart           the page
+    ui/widgets/*.dart                widgets only this feature uses
+  shared/                            widgets, theme and helpers used by several features
+\`\`\`
+
+## 2. Backend (\`modules/\`)
+
+\`\`\`ts
+// modules/todos/domain/todo.entity.ts
+export interface CreateTodoDTO {
+  title: string;
+}
+\`\`\`
+
+\`\`\`ts
+// modules/todos/use-cases/get-todos.use-case.ts
+import { db } from "core";
+
+export async function getTodos() {
+  return await db.selectFrom("todos").selectAll().orderBy("created_at", "desc").execute();
+}
+\`\`\`
+
+\`\`\`ts
+// modules/todos/use-cases/create-todo.use-case.ts
+import { db, HttpError } from "core";
+import type { CreateTodoDTO } from "../domain/todo.entity";
+
+export async function createTodo(dto: CreateTodoDTO) {
+  if (!dto.title?.trim()) throw HttpError.badRequest("Title is required");
+  return await db.insertInto("todos").values({ title: dto.title.trim() }).returningAll().executeTakeFirstOrThrow();
+}
+\`\`\`
+
+\`\`\`ts
+// modules/todos/index.ts
+export * from "./domain/todo.entity";
+export * from "./use-cases/get-todos.use-case";
+export * from "./use-cases/create-todo.use-case";
+\`\`\`
+
+\`\`\`ts
+// app/api/rpc/route.ts: add the module to the list, nothing else changes
+import * as todos from "@/modules/todos";
+
+const modules: Record<string, Record<string, unknown>> = { hello, todos };
+\`\`\`
+
+- **Everything exported from a listed module's \`index.ts\` can be called by anyone who can reach the server.** Export only what the app needs, validate every argument, and throw \`HttpError.badRequest(...)\` / \`HttpError.notFound(...)\` for bad input: the message reaches the app.
+- Arguments and results are JSON: plain objects, arrays, strings, numbers, booleans, null. Dates travel as ISO strings.
+- Tests: \`com test\` runs \`*.test.ts\` on an in-memory PostgreSQL loaded from \`schema.sql\`. Import the use case and call it; do not mock the database.
+
+## 3. Flutter UI (\`lib/\`)
+
+\`\`\`dart
+// lib/features/todos/data/todos_api.dart
+import 'package:app/backend/backend.dart';
+
+class Todo {
+  const Todo({required this.id, required this.title});
+
+  factory Todo.fromJson(Map<String, dynamic> json) => Todo(id: json['id'] as int, title: json['title'] as String);
+
+  final int id;
+  final String title;
+}
+
+/// modules/todos → getTodos()
+Future<List<Todo>> getTodos() async {
+  final data = await callBackend('todos', 'getTodos') as List<dynamic>;
+  return [for (final row in data) Todo.fromJson(row as Map<String, dynamic>)];
+}
+
+/// modules/todos → createTodo(dto)
+Future<Todo> createTodo(String title) async {
+  final data = await callBackend('todos', 'createTodo', [
+    {'title': title},
+  ]);
+  return Todo.fromJson(data as Map<String, dynamic>);
+}
+\`\`\`
+
+- \`package:app/...\` is the app's own package (\`name:\` in \`pubspec.yaml\`). Use \`package:\` imports across features, relative imports inside one feature.
+- Only \`data/*_api.dart\` files call \`callBackend\`. Pages call the functions of their feature's \`data/\` file, never \`callBackend\` or \`http\` directly, and contain no business rules: rules belong in \`modules/\`.
+- \`callBackend\` throws \`BackendException\` (message from the backend, HTTP status). Show loading, error and empty states on every page that loads data.
+- State: \`setState\`, \`FutureBuilder\`, or \`ChangeNotifier\` + \`ListenableBuilder\`. Do not add provider, riverpod, bloc or get unless the user asks for it.
+- Layouts must work on a phone-sized screen (about 390 × 844) without overflow: scroll views for long content, \`SafeArea\` on pages. Material 3; read colours and text styles from \`Theme.of(context)\`.
+- \`const\` constructors wherever possible; file names in \`snake_case.dart\`, one main class per file.
+
+## 4. Adding a feature: checklist
+
+1. Data involved? Add the table with a migration, then write the use cases in \`modules/<domain>/\` and export them from \`index.ts\`.
+2. New module? Add it to \`app/api/rpc/route.ts\`.
+3. Check the backend by itself first: \`POST /api/rpc\` with \`{"module": "<module>", "fn": "<function>", "args": [...]}\` returns \`{"data": ...}\` or \`{"error": "..."}\`.
+4. Write \`lib/features/<feature>/data/<feature>_api.dart\` (models + calls), then the page, then wire the page in \`lib/app.dart\`.
+5. Save: the preview recompiles. A Dart compile error is shown in the preview with file and line; fix it before saying the work is done.
+
+## 5. Not there yet
+
+- **Sign-in.** There is no user session between the app and the backend yet: every call is anonymous. Do not build features that depend on knowing who the user is without telling the user about this gap.
 `;
 }

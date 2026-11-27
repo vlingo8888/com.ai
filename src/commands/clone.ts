@@ -1,9 +1,9 @@
 import { join, dirname, resolve, relative } from "path";
-import { existsSync, mkdirSync, readdirSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "fs";
 import { NataApiClient } from "../core/api";
 import { saveLocalViewConfig, LocalViewConfig } from "../core/config";
 import { setupProjectEnvironment } from "../package-manager";
-import { generateAgentsGuide } from "../templates/ai_guidelines";
+import { generateAgentsGuide, generateFlutterAgentsGuide, isFlutterProject, writeAgentsGuide } from "../templates/ai_guidelines";
 import { logger, colors } from "../core/logger";
 
 export interface CloneOptions {
@@ -101,13 +101,18 @@ export async function cloneView(viewIdArg: string | number, options: CloneOption
     logger.fileItem(cleanPath, size, isLast);
   }
 
-  // Step 4: Auto-detect imports, generate manifests (package.json, tsconfig.json) & optional install
+  // Step 4: Auto-detect imports, generate manifests (package.json, tsconfig.json) & optional install.
+  // A mobile view (Flutter UI in lib/, TypeScript backend in modules/) gets the backend's manifests
+  // but no web page styles.
+  const flutter = isFlutterProject(targetDir);
+  const hadGlobalsCss = existsSync(join(targetDir, "app", "globals.css"));
   await setupProjectEnvironment(
     targetDir,
     viewDetails?.name || `view-${viewId}`,
     files,
     { install: options.install }
   );
+  if (flutter && !hadGlobalsCss) rmSync(join(targetDir, "app", "globals.css"), { force: true });
 
   // Step 5: Save local config & auxiliary files
   saveLocalViewConfig(targetDir, {
@@ -130,29 +135,15 @@ export async function cloneView(viewIdArg: string | number, options: CloneOption
 
   const readmePath = join(targetDir, "README.md");
   if (!existsSync(readmePath)) {
-    const readmeContent = `# ${viewDetails?.name || `View ${viewId}`}\n\nCloned from **Com.AI.VN View #${viewId}**.\n\n## Development\n\`\`\`bash\n# Start the local development & preview server (Zero-Install ESM)\ncom dev\n\n# Sync local changes back to the cloud\ncom push\n\`\`\`\n\n## AI Architecture Guide\nSee [AGENTS.md](./AGENTS.md) for full project architecture, \`core\` database helpers, and \`modules/\` structure for AI coding assistants.\n`;
+    const readmeContent = flutter
+      ? `# ${viewDetails?.name || `View ${viewId}`}\n\nMobile app, cloned from **Com.AI.VN View #${viewId}**: Flutter UI in \`lib/\`, TypeScript backend in \`modules/\`.\n\n- Open it in COM Studio to preview: the Dart code is compiled inside the app, the backend runs with \`com dev\`.\n- \`com push\` syncs local changes back to the cloud.\n\nSee [AGENTS.md](./AGENTS.md) for the folder structure and the rules for AI coding assistants.\n`
+      : `# ${viewDetails?.name || `View ${viewId}`}\n\nCloned from **Com.AI.VN View #${viewId}**.\n\n## Development\n\`\`\`bash\n# Start the local development & preview server (Zero-Install ESM)\ncom dev\n\n# Sync local changes back to the cloud\ncom push\n\`\`\`\n\n## AI Architecture Guide\nSee [AGENTS.md](./AGENTS.md) for full project architecture, \`core\` database helpers, and \`modules/\` structure for AI coding assistants.\n`;
     await Bun.write(readmePath, readmeContent);
   }
 
-  // Generate .agents/rules, .agent/rules, .antigravityrules & AGENTS.md
-  const agentsDir = join(targetDir, ".agents", "rules");
-  const agentLegacyDir = join(targetDir, ".agent", "rules");
-  const agentsRulePath = join(agentsDir, "architecture.md");
-  const agentLegacyRulePath = join(agentLegacyDir, "architecture.md");
-  const antigravityRulesPath = join(targetDir, ".antigravityrules");
-  const agentsGuidePath = join(targetDir, "AGENTS.md");
-  const agentsGuideContent = generateAgentsGuide(viewDetails?.name || `View #${viewId}`, viewId);
-
-  try {
-    const { mkdirSync } = await import("fs");
-    if (!existsSync(agentsDir)) mkdirSync(agentsDir, { recursive: true });
-    if (!existsSync(agentLegacyDir)) mkdirSync(agentLegacyDir, { recursive: true });
-    await Bun.write(agentsRulePath, agentsGuideContent);
-    await Bun.write(agentLegacyRulePath, agentsGuideContent);
-  } catch {}
-
-  await Bun.write(antigravityRulesPath, agentsGuideContent);
-  await Bun.write(agentsGuidePath, agentsGuideContent);
+  // AGENTS.md: the guide for AI coding assistants (one file; Flutter apps get their own guide)
+  const guideName = viewDetails?.name || `View #${viewId}`;
+  await writeAgentsGuide(targetDir, flutter ? generateFlutterAgentsGuide(guideName, viewId) : generateAgentsGuide(guideName, viewId));
 
   // Types of the view's database schema (read only: nothing is written to .env)
   let dbStatusLabel = "No database configured";
@@ -174,7 +165,7 @@ export async function cloneView(viewIdArg: string | number, options: CloneOption
     { label: "Files Extracted", value: `${files.length} files (${(totalBytes / 1024).toFixed(1)} KB)` },
     { label: "Runtime Mode", value: options.install ? "Local node_modules" : "ESM Zero-Install (Instant)", color: colors.emerald },
     { label: "Database Schema", value: dbStatusLabel, color: colors.yellow },
-    { label: "AI Guide", value: ".antigravityrules (Created)", color: colors.bold + colors.cyan },
+    { label: "AI Guide", value: "AGENTS.md (Created)", color: colors.bold + colors.cyan },
     { label: "Target Directory", value: relTargetDir, color: colors.green },
     { label: "Environment Status", value: "Ready for development", color: colors.emerald },
   ]);
@@ -182,7 +173,7 @@ export async function cloneView(viewIdArg: string | number, options: CloneOption
   // Next steps call to action
   logger.nextSteps([
     { cmd: `cd ${relTargetDir}`, desc: "Navigate into the project directory" },
-    { cmd: "com dev", desc: "Start local preview server with live reload" },
+    { cmd: "com dev", desc: flutter ? "Start the backend (the Flutter UI is previewed in COM Studio)" : "Start local preview server with live reload" },
     { cmd: "com push", desc: "Deploy & synchronize changes back to Cloud" },
   ]);
 }
