@@ -132,11 +132,11 @@ impl SsrWorker {
 pub(crate) fn print_logs(stdout: &str, stderr: &str) {
     let out = stdout.trim_end();
     if !out.trim().is_empty() {
-        println!("{out}");
+        crate::term::write_stdout(format!("{out}\n"));
     }
     let err = stderr.trim_end();
     if !err.trim().is_empty() {
-        eprintln!("{err}");
+        crate::term::write_stderr(format!("{err}\n"));
     }
 }
 
@@ -149,6 +149,6 @@ pub(crate) fn print_server_logs(stdout: &str, start: &str, end: &str) {
     };
     let logs = logs.trim_end();
     if !logs.trim().is_empty() {
-        println!("{logs}");
+        crate::term::write_stdout(format!("{logs}\n"));
     }
 }

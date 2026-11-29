@@ -501,7 +501,18 @@ async function runCommand(cmd: string, input: any, body: Uint8Array): Promise<Ha
 
 // ---------- Tailwind CSS (served inline in the page and at /_nata/styles.css) ----------
 
-let stylesheetCache: { input: string; dependencies: string[]; stamp: string; css: string } | null = null;
+interface CachedStylesheet {
+  input: string;
+  dependencies: string[];
+  stamp: string;
+  compiler: any;
+  scanner: any;
+  /** Output of `compiler.build`, before `optimize` */
+  built: string;
+  css: string;
+}
+let stylesheetCache: CachedStylesheet | null = null;
+let stylesheetQueue: Promise<unknown> = Promise.resolve();
 
 async function loadTailwind() {
   try {
@@ -517,25 +528,43 @@ async function loadTailwind() {
 }
 
 /**
- * Compiles the project stylesheet the way `@tailwindcss/cli` does: compile the CSS, scan the project
- * with Oxide for class candidates, build. Cached until the CSS or one of its imports changes (code
- * changes restart the worker, which drops the cache).
+ * The project stylesheet, one request at a time: pages loading together would otherwise each compile
+ * it, and the worker answers nothing else meanwhile. The ones that waited get the cached result.
  */
-async function buildStylesheet(input: { entry: string | null; css: string }) {
+function buildStylesheet(input: { entry: string | null; css: string }) {
+  const result = stylesheetQueue.then(() => compileStylesheet(input));
+  stylesheetQueue = result.catch(() => {});
+  return result;
+}
+
+/**
+ * Compiles the project stylesheet the way `@tailwindcss/cli` does: compile the CSS, scan the project
+ * with Oxide for class candidates, build. The compiler is kept until the CSS or one of its imports
+ * changes. The project is scanned every time (code changes do not restart the worker): the compiler
+ * adds the new candidates to what it has built, and returns the same CSS when there are none.
+ */
+async function compileStylesheet(input: { entry: string | null; css: string }) {
   const { statSync } = await import("fs");
   const { dirname } = await import("path");
   const cwd = process.cwd();
+  const from = input.entry || join(cwd, "app", "globals.css");
   // mtimes of the CSS files the entry imports: editing any of them invalidates the cache
   const stamp = (files: string[]) =>
     files.map((f) => { try { return f + ":" + statSync(f).mtimeMs; } catch { return f; } }).join("|");
 
-  if (stylesheetCache && stylesheetCache.input === input.css && stylesheetCache.stamp === stamp(stylesheetCache.dependencies)) {
-    return { css: stylesheetCache.css, cached: true };
+  const tw = await loadTailwind();
+  const optimize = (built: string): string => tw.optimize(built, { file: from, minify: process.env.NODE_ENV === "production" }).code;
+
+  const cache = stylesheetCache;
+  if (cache && cache.input === input.css && cache.stamp === stamp(cache.dependencies)) {
+    const built = cache.compiler.build(cache.scanner.scan());
+    if (built === cache.built) return { css: cache.css, cached: true };
+    cache.css = optimize(built);
+    cache.built = built;
+    return { css: cache.css, cached: false };
   }
 
-  const tw = await loadTailwind();
   const dependencies = new Set<string>();
-  const from = input.entry || join(cwd, "app", "globals.css");
   const compiler = await tw.compile(input.css, { base: input.entry ? dirname(input.entry) : cwd, from, onDependency: (p: string) => dependencies.add(p) });
   const sources =
     compiler.root === "none" ? [] : compiler.root === null ? [{ base: cwd, pattern: "**/*", negated: false }] : [{ ...compiler.root, negated: false }];
@@ -543,10 +572,10 @@ async function buildStylesheet(input: { entry: string | null; css: string }) {
   const ignored = [".nata/**", "node_modules/**", "data/**"].map((pattern) => ({ base: cwd, pattern, negated: true }));
   const scanner = new tw.Scanner({ sources: [...sources, ...compiler.sources, ...ignored] });
   const built = compiler.build(scanner.scan());
-  const css = tw.optimize(built, { file: from, minify: process.env.NODE_ENV === "production" }).code;
+  const css = optimize(built);
 
   const depList = [...dependencies];
-  stylesheetCache = { input: input.css, dependencies: depList, stamp: stamp(depList), css };
+  stylesheetCache = { input: input.css, dependencies: depList, stamp: stamp(depList), compiler, scanner, built, css };
   return { css, cached: false };
 }
 
@@ -711,6 +740,26 @@ function take(bytes: number): Uint8Array {
   buffered -= bytes;
   return out;
 }
+/**
+ * A frame that cannot be decoded means the position in the input is lost. The process must end then:
+ * an error here would only stop this loop, and the engine would keep sending requests to a worker that
+ * never answers. It starts another one once this one is gone.
+ */
+function decodeFrame(frame: Uint8Array): { kind: number; id: number; meta: any; body: Uint8Array } {
+  try {
+    const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+    const metaLength = view.getUint32(5, true);
+    return {
+      kind: view.getUint8(0),
+      id: view.getUint32(1, true),
+      meta: JSON.parse(decoder.decode(frame.subarray(9, 9 + metaLength))),
+      body: frame.subarray(9 + metaLength),
+    };
+  } catch (err: any) {
+    realStderrWrite(`⨯ The server worker received a broken request and has to restart: ${err?.message || err}\n`);
+    return realExit(1);
+  }
+}
 const reader = Bun.stdin.stream().getReader();
 while (true) {
   const { value, done } = await reader.read();
@@ -727,12 +776,7 @@ while (true) {
     if (buffered < frameLength) break;
     const frame = take(frameLength);
     frameLength = -1;
-    const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
-    const kind = view.getUint8(0);
-    const id = view.getUint32(1, true);
-    const metaLength = view.getUint32(5, true);
-    const meta = JSON.parse(decoder.decode(frame.subarray(9, 9 + metaLength)));
-    const body = frame.subarray(9 + metaLength);
+    const { kind, id, meta, body } = decodeFrame(frame);
 
     if (kind === KIND_SHUTDOWN) realExit(0);
     if (kind === KIND_REQUEST) handleRequest(id, meta, body);

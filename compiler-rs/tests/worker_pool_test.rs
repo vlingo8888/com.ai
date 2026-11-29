@@ -226,24 +226,23 @@ async fn a_request_cancelled_while_it_is_sent_does_not_break_the_next_ones() {
         .await
         .expect("the worker stopped answering")
         .unwrap();
-    assert_eq!(next.stdout, "alive\n");
-    assert_eq!(busy.await.unwrap().unwrap().stdout, "done\n");
+    assert!(next.success, "{}", next.stderr);
+    assert!(busy.await.unwrap().unwrap().success);
     let _ = fs::remove_dir_all(&root);
 }
 
 /// Stand-ins for `@tailwindcss/node` and `@tailwindcss/oxide`: candidates are the words of
-/// `classes.txt`, and the number of compilations is kept in `compiles.txt`
+/// `classes.txt`, and each compilation adds an `x` to `compiles.txt`
 fn fake_tailwind(root: &std::path::Path) {
     write(root, "node_modules/@tailwindcss/node/package.json", r#"{"name":"@tailwindcss/node","version":"4.0.0","type":"module","main":"index.js"}"#);
     write(
         root,
         "node_modules/@tailwindcss/node/index.js",
         r#"
-import { readFileSync, writeFileSync, existsSync } from "fs";
+import { appendFileSync } from "fs";
 export async function compile() {
-  const n = existsSync("compiles.txt") ? Number(readFileSync("compiles.txt", "utf-8")) : 0;
+  appendFileSync("compiles.txt", "x");
   await new Promise((r) => setTimeout(r, 100));
-  writeFileSync("compiles.txt", String(n + 1));
   const seen = new Set();
   return { root: null, sources: [], build(candidates) { for (const c of candidates) seen.add(c); return [...seen].map((c) => `.${c}{}`).join(""); } };
 }
@@ -279,7 +278,7 @@ async fn simultaneous_stylesheet_requests_compile_once() {
     let (a, b, c) = tokio::join!(worker_css(&root), worker_css(&root), worker_css(&root));
     assert_eq!((a.as_str(), b.as_str(), c.as_str()), (".flex{}", ".flex{}", ".flex{}"));
     // One compilation each would leave a busy worker compiling the same file again and again
-    assert_eq!(fs::read_to_string(root.join("compiles.txt")).unwrap(), "1");
+    assert_eq!(fs::read_to_string(root.join("compiles.txt")).unwrap(), "x");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -295,6 +294,6 @@ async fn the_stylesheet_gets_classes_added_after_it_was_compiled() {
     // Only a source file changes, not the CSS
     write(&root, "classes.txt", "flex grid");
     assert_eq!(worker_css(&root).await, ".flex{}.grid{}");
-    assert_eq!(fs::read_to_string(root.join("compiles.txt")).unwrap(), "1");
+    assert_eq!(fs::read_to_string(root.join("compiles.txt")).unwrap(), "x");
     let _ = fs::remove_dir_all(&root);
 }

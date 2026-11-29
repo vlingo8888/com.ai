@@ -210,6 +210,68 @@ describe.each(BUNDLERS)("deps bundler: bundleDependency (%s)", (_name, bundler) 
     expect(readFileSync(join(dir, "projectB/kv.js"), "utf-8")).toContain("Math.random");
   });
 
+  // react-aria's shape: entries that reach the same files, which the package does not export. `a` and `b`
+  // each have a `./context.js` of their own directory too, imported with the same text
+  const aria = join(dir, "node_modules/aria");
+  for (const sub of ["list", "item", "internal"]) mkdirSync(join(aria, "dist", sub), { recursive: true });
+  writeFileSync(
+    join(aria, "package.json"),
+    JSON.stringify({ name: "aria", type: "module", exports: { "./List": "./dist/List.js", "./Item": "./dist/Item.js" } }),
+  );
+  writeFileSync(join(aria, "dist/List.js"), 'import { state } from "./list/state.js";\nimport { inner } from "./internal/inner.js";\nimport { only } from "./list/only.js";\nexport const List = { state, inner, only };\n');
+  writeFileSync(join(aria, "dist/Item.js"), 'import { state } from "./list/state.js";\nimport { inner } from "./internal/inner.js";\nexport const Item = { state, inner };\n');
+  writeFileSync(join(aria, "dist/list/state.js"), 'import { ListContext } from "./context.js";\nexport const state = { ListContext };\n');
+  writeFileSync(join(aria, "dist/list/context.js"), 'export const ListContext = { id: "list-context" };\n');
+  writeFileSync(join(aria, "dist/list/only.js"), 'export const only = "used-by-list-only";\n');
+  writeFileSync(join(aria, "dist/internal/inner.js"), 'import { InnerContext } from "./context.js";\nexport const inner = { InnerContext };\n');
+  writeFileSync(join(aria, "dist/internal/context.js"), 'export const InnerContext = { id: "inner-context" };\n');
+
+  it("shares the files two entries reach, even when the package does not export them (react-aria's contexts)", async () => {
+    // Follows the bundles as the browser does, from the two entries
+    const modules = new Map<string, string>();
+    const load = async (spec: string) => {
+      if (modules.has(spec)) return;
+      modules.set(spec, "");
+      const outFile = join(dir, "out/aria", spec.replaceAll("/", "__") + ".js");
+      await bundleDependency({ spec, outFile, resolveDir: dir, ...bundler });
+      const code = readFileSync(outFile, "utf-8");
+      modules.set(spec, code);
+      for (const [, dep] of code.matchAll(/["']\/_nata\/deps\/([^"']+)["']/g)) await load(dep);
+    };
+    await load("aria/List");
+    await load("aria/Item");
+    const holding = (text: string) => [...modules].filter(([, code]) => code.includes(text)).map(([spec]) => spec);
+    expect(holding('"list-context"')).toHaveLength(1);
+    expect(holding('"inner-context"')).toHaveLength(1);
+    // A file one module reaches is still part of it: only what is shared costs a request
+    expect(holding('"used-by-list-only"')).toEqual(["aria/List"]);
+    expect([...modules.keys()].sort()).toEqual(["aria/Item", "aria/List", "aria/dist/internal/inner.js", "aria/dist/list/state.js"]);
+  });
+
+  // The same two `./context.js`, shared themselves: each entry imports them through different files
+  const mixed = join(dir, "node_modules/mixed");
+  for (const sub of ["x", "y"]) mkdirSync(join(mixed, "dist", sub), { recursive: true });
+  writeFileSync(join(mixed, "package.json"), JSON.stringify({ name: "mixed", type: "module", exports: { "./A": "./dist/A.js", "./B": "./dist/B.js" } }));
+  for (const entry of ["A", "B"]) {
+    writeFileSync(join(mixed, `dist/${entry}.js`), `import { x } from "./x/${entry}.js";\nimport { y } from "./y/${entry}.js";\nexport const ${entry} = { x, y };\n`);
+    writeFileSync(join(mixed, `dist/x/${entry}.js`), 'import X from "./context.js";\nexport const x = X;\n');
+    writeFileSync(join(mixed, `dist/y/${entry}.js`), 'import Y, { name } from "./context.js";\nexport const y = { Y, name };\n');
+  }
+  writeFileSync(join(mixed, "dist/x/context.js"), 'const X = { id: "x-context" };\nexport default X;\n');
+  writeFileSync(join(mixed, "dist/y/context.js"), 'const Y = { id: "y-context" };\nexport default Y;\nexport const name = "y";\n');
+
+  it("tells apart shared files that are imported with the same relative path", async () => {
+    for (const entry of ["A", "B"]) {
+      const outFile = join(dir, `out/mixed-${entry}.js`);
+      await bundleDependency({ spec: `mixed/${entry}`, outFile, resolveDir: dir, ...bundler });
+      const code = readFileSync(outFile, "utf-8");
+      expect(code).toContain('"/_nata/deps/mixed/dist/x/context.js"');
+      expect(code).toContain('"/_nata/deps/mixed/dist/y/context.js"');
+      expect(code).not.toContain('"x-context"');
+      expect(code).not.toContain('"y-context"');
+    }
+  });
+
   // lucide-react's shape: no `exports`, "sideEffects": false, icons built by a shared factory that reads
   // a React context. The compiler imports icons by file (swc_compiler/barrel.rs): each is its own bundle
   mkdirSync(join(dir, "node_modules/glyphs/dist/icons"), { recursive: true });

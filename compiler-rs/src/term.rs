@@ -12,8 +12,22 @@
 //! requests never interleave their lines. `NO_COLOR=1` disables ANSI colors.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+/// Writes to stdout. Unlike `print!`, which panics (and so ends the engine) when whoever reads the
+/// output is gone, e.g. COM Studio quit and left the server running: the text is dropped instead.
+pub fn write_stdout(text: impl AsRef<str>) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_ref().as_bytes());
+    let _ = out.flush();
+}
+
+/// `write_stdout` for stderr
+pub fn write_stderr(text: impl AsRef<str>) {
+    let _ = std::io::stderr().lock().write_all(text.as_ref().as_bytes());
+}
 
 pub struct Palette {
     pub on: bool,
@@ -67,7 +81,7 @@ fn elapsed_since_start_ms() -> f64 {
 
 pub fn ready() {
     let ms = elapsed_since_start_ms();
-    print!("{}", format_ready(&Palette::from_env(), ms));
+    write_stdout(format_ready(&Palette::from_env(), ms));
 }
 
 pub fn format_request(p: &Palette, method: &str, path: &str, status: u16, ms: f64) -> String {
@@ -82,7 +96,7 @@ pub fn format_request(p: &Palette, method: &str, path: &str, status: u16, ms: f6
 }
 
 pub fn request(method: &str, path: &str, status: u16, ms: f64) {
-    print!("{}", format_request(&Palette::from_env(), method, path, status, ms));
+    write_stdout(format_request(&Palette::from_env(), method, path, status, ms));
 }
 
 pub fn format_success(p: &Palette, msg: &str) -> String {
@@ -90,22 +104,22 @@ pub fn format_success(p: &Palette, msg: &str) -> String {
 }
 
 pub fn success(msg: &str) {
-    print!("{}", format_success(&Palette::from_env(), msg));
+    write_stdout(format_success(&Palette::from_env(), msg));
 }
 
 pub fn event(msg: &str) {
     let p = Palette::from_env();
-    print!(" {} {}\n", p.dim("○"), msg);
+    write_stdout(format!(" {} {}\n", p.dim("○"), msg));
 }
 
 pub fn info(msg: &str) {
     let p = Palette::from_env();
-    print!(" {} {}\n", p.dim("-"), msg);
+    write_stdout(format!(" {} {}\n", p.dim("-"), msg));
 }
 
 pub fn warn(msg: &str) {
     let p = Palette::from_env();
-    print!(" {} {}\n", p.yellow("⚠"), msg);
+    write_stdout(format!(" {} {}\n", p.yellow("⚠"), msg));
 }
 
 /// Prints a warning only the first time this exact `key` is seen (e.g. SSR fallback per route + reason).
@@ -138,7 +152,7 @@ pub fn format_error(p: &Palette, title: &str, detail: Option<&str>, frame: Optio
 }
 
 pub fn error(title: &str, detail: Option<&str>, frame: Option<&str>) {
-    eprint!("{}", format_error(&Palette::from_env(), title, detail, frame));
+    write_stderr(format_error(&Palette::from_env(), title, detail, frame));
 }
 
 /// Next.js-style code frame (`> 5 | code` + caret line) around a 1-based `line`/`column`.

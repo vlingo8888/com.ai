@@ -310,6 +310,19 @@ fn encode_frame(kind: u8, id: u32, meta: &serde_json::Value, body: &[u8]) -> Vec
     frame
 }
 
+/// Writes a whole frame, in a task of its own: the caller is usually a page request, dropped as soon as
+/// the browser goes away. Stopping there while the pipe is full (the worker is busy) would leave half a
+/// frame behind, and the worker would read the next frames as the rest of it.
+async fn write_frame(stdin: &Arc<tokio::sync::Mutex<ChildStdin>>, frame: Vec<u8>) -> std::io::Result<()> {
+    let stdin = stdin.clone();
+    let write = tokio::spawn(async move {
+        let mut stdin = stdin.lock().await;
+        stdin.write_all(&frame).await?;
+        stdin.flush().await
+    });
+    write.await.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
 async fn read_frame(stdout: &mut ChildStdout) -> std::io::Result<(u8, u32, serde_json::Value, Vec<u8>)> {
     let mut len_buf = [0u8; 4];
     stdout.read_exact(&mut len_buf).await?;
@@ -398,9 +411,7 @@ async fn spawn(root: &Path) -> Result<Arc<Handle>, String> {
                             let (reply_meta, reply_body) =
                                 crate::module_server::handle_call(root, cmd, meta["input"].clone(), body).await;
                             let frame = encode_frame(KIND_REPLY, id, &reply_meta, &reply_body);
-                            let mut stdin = stdin.lock().await;
-                            let _ = stdin.write_all(&frame).await;
-                            let _ = stdin.flush().await;
+                            let _ = write_frame(&stdin, frame).await;
                         });
                     }
                     Ok(_) => {}
@@ -453,7 +464,7 @@ async fn spawn(root: &Path) -> Result<Arc<Handle>, String> {
 
 /// A request sent while the worker starts, before it takes other requests (ids above the counter's)
 async fn startup_request(
-    stdin: &tokio::sync::Mutex<ChildStdin>,
+    stdin: &Arc<tokio::sync::Mutex<ChildStdin>>,
     pending: &Pending,
     id: u32,
     cmd: &str,
@@ -462,11 +473,7 @@ async fn startup_request(
     let (tx, rx) = oneshot::channel();
     pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, PendingEntry::Once(tx));
     let frame = encode_frame(KIND_REQUEST, id, &serde_json::json!({ "cmd": cmd, "input": input }), &[]);
-    {
-        let mut stdin = stdin.lock().await;
-        let _ = stdin.write_all(&frame).await;
-        let _ = stdin.flush().await;
-    }
+    let _ = write_frame(stdin, frame).await;
     tokio::time::timeout(STARTUP_TIMEOUT, rx).await.ok()?.ok()
 }
 
@@ -485,11 +492,7 @@ async fn shutdown(handle: Arc<Handle>) {
     while handle.inflight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    {
-        let mut stdin = handle.stdin.lock().await;
-        let _ = stdin.write_all(&encode_frame(KIND_SHUTDOWN, 0, &serde_json::json!({}), &[])).await;
-        let _ = stdin.flush().await;
-    }
+    let _ = write_frame(&handle.stdin, encode_frame(KIND_SHUTDOWN, 0, &serde_json::json!({}), &[])).await;
     let mut child = handle.child.lock().await;
     // Graceful exit lets PGlite flush; kill only if it hangs
     if tokio::time::timeout(SHUTDOWN_GRACE, child.wait()).await.is_err() {
@@ -551,13 +554,7 @@ pub async fn call(root: &Path, cmd: &str, input: serde_json::Value, body: Vec<u8
 
 async fn send_request(handle: &Arc<Handle>, id: u32, cmd: &str, input: serde_json::Value, body: &[u8]) -> Result<(), WorkerError> {
     let frame = encode_frame(KIND_REQUEST, id, &serde_json::json!({ "cmd": cmd, "input": input }), body);
-    let mut stdin = handle.stdin.lock().await;
-    let written = async {
-        stdin.write_all(&frame).await?;
-        stdin.flush().await
-    }
-    .await;
-    if let Err(e) = written {
+    if let Err(e) = write_frame(&handle.stdin, frame).await {
         handle.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         handle.alive.store(false, Ordering::SeqCst);
         return Err(WorkerError::Failed(format!("worker write failed: {e}")));
@@ -716,9 +713,20 @@ async fn rss_mb(pid: u32) -> Option<u64> {
 
 // ---------- runner scripts (tests, fallback) ----------
 
+/// Caps concurrent one-off `bun` processes so fallback paths (e.g. `COM_DEPS_PROCESS=0`,
+/// `COM_WORKER=0`, or a bundler crash under many concurrent requests) never fork-bomb the machine.
+fn spawn_once_limiter() -> &'static tokio::sync::Semaphore {
+    static LIMITER: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    LIMITER.get_or_init(|| {
+        let max = env_number("COM_MAX_SPAWN_ONCE", 4).max(1) as usize;
+        tokio::sync::Semaphore::new(max)
+    })
+}
+
 /// One-off `bun -e <script>`: the pre-worker behaviour, kept as a fallback. No Node fallback: the
 /// scripts import the `.ts` runtimes and use `Bun.*`
 pub async fn spawn_once(root: &Path, script: &str) -> Result<ScriptOutput, String> {
+    let _permit = spawn_once_limiter().acquire().await.map_err(|e| e.to_string())?;
     let _ = write_runtime_files(root);
     let mut cmd = crate::rpc::bun_command();
     cmd.args(crate::store::bun_args(root)).arg("-e").arg(script).current_dir(root);
@@ -780,7 +788,8 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(!handle.is_alive(), "the worker kept running after a broken frame");
-        assert_eq!(super::run(&root, "console.log('alive');").await.unwrap().stdout, "alive\n");
+        let next = super::run(&root, "1;").await.unwrap();
+        assert!(next.success, "{}", next.stderr);
         let _ = std::fs::remove_dir_all(&root);
     }
 

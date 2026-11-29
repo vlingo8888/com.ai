@@ -54,8 +54,10 @@ pub fn installed_version(root: &Path, name: &str) -> Option<String> {
 /// a package exports as another specifier is imported from it, so `use-intl` and `use-intl/react` share
 /// one React context; v9: likewise for wildcard exports imported by subpath, so `konva` and the
 /// `konva/lib/Core.js` of react-konva share one Konva object; v10: on Windows the named exports of a
-/// CommonJS file that re-exports another (react-server-dom-webpack/client.browser) were lost)
-const BUNDLE_FORMAT: &str = "v10";
+/// CommonJS file that re-exports another (react-server-dom-webpack/client.browser) were lost; v11: files
+/// several entries of a package reach without it exporting them are shared, so react-aria's entries use
+/// the same React contexts)
+const BUNDLE_FORMAT: &str = "v11";
 
 /// Where the bundled module for `spec` at `version` is cached
 pub fn cache_path(root: &Path, spec: &str, version: &str) -> PathBuf {
@@ -339,10 +341,12 @@ async fn resolve_with(root: &Path, spec: &str, request: Request) -> DepResult {
     // progress of this session's bundles (`done/total`; prefetches add to the total as they are found)
     let browser = (request == Request::Browser).then(|| BundleGuard::new());
     crate::term::event(&format!("Bundling {spec}@{version} · {}", bundle_progress(false)));
-    let errors = match bundle(root, &input).await {
+    let errors = match bundle(root, &input, request).await {
         Ok(errors) => errors,
         Err(e) => {
-            crate::term::warn(&format!("No JavaScript runtime to bundle {spec} ({e}), loading it from esm.sh"));
+            if request == Request::Browser {
+                crate::term::warn(&format!("No JavaScript runtime to bundle {spec} ({e}), loading it from esm.sh"));
+            }
             return DepResult::Fallback(esm_sh_url(spec));
         }
     };
@@ -447,6 +451,21 @@ fn prefetch_imports(root: &Path, spec: &str, code: &str) {
     }
 }
 
+/// Caps how many background prefetches run at once: packages like `date-fns` (245+ subpaths) or
+/// `@base-ui/react` (100+ shared files) otherwise flood the bundler process all at once, letting the
+/// tail of the queue hit its 120s timeout and fall back to hundreds of simultaneous Bun processes.
+fn prefetch_limiter() -> &'static tokio::sync::Semaphore {
+    static LIMITER: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    LIMITER.get_or_init(|| {
+        let concurrency = std::env::var("COM_DEPS_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(4);
+        tokio::sync::Semaphore::new(concurrency)
+    })
+}
+
 /// Bundles `specs` in the background (behind the browser's requests in the bundler's queue); a spec
 /// already being prefetched is skipped. Its own imports follow (`prefetch_imports`).
 pub fn prefetch(root: &Path, specs: Vec<String>) {
@@ -461,6 +480,7 @@ pub fn prefetch(root: &Path, specs: Vec<String>) {
         let root = root.to_path_buf();
         // Boxed: `resolve_with` spawns this future, which runs `resolve_with`
         let task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
+            let _permit = prefetch_limiter().acquire().await;
             let _ = resolve_with(&root, &spec, Request::Prefetch).await;
             prefetch_state().lock().unwrap_or_else(|e| e.into_inner()).1.remove(&key);
         });
@@ -504,17 +524,22 @@ pub fn prewarm(root: &Path) {
 }
 
 /// Runs `bundleDependency(input)`: in the project's bundler process (retried once, it may have just
-/// exited after being idle), else in a one-off process. `Ok` holds the bundler's errors, if any;
-/// `Err` means no JavaScript runtime could run it.
-async fn bundle(root: &Path, input: &serde_json::Value) -> Result<String, String> {
+/// exited after being idle), else in a one-off process (browser requests only — background prefetches
+/// must never spawn one-off Bun processes if the bundler process is unavailable). `Ok` holds the
+/// bundler's errors, if any; `Err` means no JavaScript runtime could run it.
+async fn bundle(root: &Path, input: &serde_json::Value, request: Request) -> Result<String, String> {
     // `COM_DEPS_PROCESS=0`: a one-off process per package, as before the bundler process
     let attempts = if matches!(std::env::var("COM_DEPS_PROCESS").as_deref(), Ok("0") | Ok("false")) { 0 } else { 2 };
+    let mut last_unavailable = None;
     for _ in 0..attempts {
         match crate::deps_process::bundle(root, input).await {
             Ok(()) => return Ok(String::new()),
             Err(crate::deps_process::BundleError::Failed(message)) => return Ok(message),
-            Err(crate::deps_process::BundleError::Unavailable(_)) => {}
+            Err(crate::deps_process::BundleError::Unavailable(reason)) => last_unavailable = Some(reason),
         }
+    }
+    if request == Request::Prefetch && attempts > 0 {
+        return Err(last_unavailable.unwrap_or_else(|| "bundler process unavailable".to_string()));
     }
     let script = format!(
         "import {{ bundleDependency }} from {};\nawait bundleDependency({});\n",
@@ -568,10 +593,10 @@ mod tests {
     #[test]
     fn cache_path_is_versioned_per_subpath() {
         let root = Path::new("/p");
-        assert_eq!(cache_path(root, "react", "19.1.0"), Path::new("/p/.nata/deps/v10/react@19.1.0/index.js"));
+        assert_eq!(cache_path(root, "react", "19.1.0"), Path::new("/p/.nata/deps/v11/react@19.1.0/index.js"));
         assert_eq!(
             cache_path(root, "@hookform/resolvers/zod", "3.9.0"),
-            Path::new("/p/.nata/deps/v10/@hookform__resolvers@3.9.0/zod.js")
+            Path::new("/p/.nata/deps/v11/@hookform__resolvers@3.9.0/zod.js")
         );
     }
 }

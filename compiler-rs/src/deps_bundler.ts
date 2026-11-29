@@ -271,7 +271,97 @@ export function packageEntries(spec: string, resolveDir: string, nodeEnv: string
   }
   for (const [file, specifier] of alternates) if (!entries.has(file)) entries.set(file, specifier);
   if (wildcards.length > 0) addWildcardEntries(entries, name, pkgDir, resolveDir, wildcards);
+  addSharedFiles(entries, name, pkgDir);
   return entries;
+}
+
+/** Shared files per package and set of entries: reading a package's imports again for each of its entries is slow */
+const sharedFilesCache = new Map<string, Map<string, string>>();
+
+/**
+ * Files the package does not export but several of its entries reach (the files with react-aria's React
+ * contexts): each bundle would get its own copy, and a provider of one entry is invisible to another.
+ * They become modules of their own, requested by path (`react-aria/dist/...`, see packageFile). A file
+ * only one module reaches stays part of it, so only what is really shared costs a request.
+ */
+function addSharedFiles(entries: Map<string, string>, name: string, pkgDir: string) {
+  if (new Set(entries.values()).size < 2) return;
+  const manifestFile = join(pkgDir, "package.json");
+  const manifest = JSON.parse(readFileSync(manifestFile, "utf-8"));
+  // `browser: { "./a.js": "./b.js" }` replaces files as they are imported: by path, the original would load
+  if (manifest.browser && typeof manifest.browser === "object") return;
+  const key = [pkgDir, manifest.version, statSync(manifestFile).mtimeMs, ...[...entries].map((e) => e.join("=")).sort()].join("\n");
+  let shared = sharedFilesCache.get(key);
+  if (!shared) {
+    shared = findSharedFiles(entries, name, pkgDir);
+    sharedFilesCache.set(key, shared);
+  }
+  for (const [file, spec] of shared) entries.set(file, spec);
+}
+
+function findSharedFiles(entries: Map<string, string>, name: string, pkgDir: string): Map<string, string> {
+  const transpiler = new Bun.Transpiler({ loader: "jsx" });
+  const importsOf = new Map<string, string[]>();
+  const imports = (file: string): string[] => {
+    let found = importsOf.get(file);
+    if (found) return found;
+    found = [];
+    importsOf.set(file, found);
+    try {
+      for (const { path, kind } of transpiler.scanImports(readFileSync(file, "utf-8"))) {
+        if (!/^\.\.?\//.test(path) || (kind !== "import-statement" && kind !== "dynamic-import")) continue;
+        try {
+          const target = realpathSync(Bun.resolveSync(path, dirname(file)));
+          if (target.startsWith(pkgDir + sep) && /\.m?js$/.test(target)) found.push(target);
+        } catch {}
+      }
+    } catch {}
+    return found;
+  };
+  const specOf = (file: string) => name + "/" + relative(pkgDir, file).split(sep).join("/");
+  // Only what the dev server can serve as a module of its own (`is_valid_specifier` in deps.rs)
+  const canShare = (file: string) => {
+    const spec = specOf(file);
+    return /^[\w@./-]+$/.test(spec) && !spec.includes("/node_modules/") && isEsmModule(file);
+  };
+
+  // Each module, with the files bundled into it. A file that two modules reach becomes a module, unless
+  // all its importers are reached by the same ones: it may then belong to one of those importers once
+  // they are modules, which the next round finds out
+  const shared = new Map<string, string>();
+  const rejected = new Set<string>();
+  for (;;) {
+    const modules = new Map([...entries, ...shared]);
+    const reachedBy = new Map<string, Set<string>>();
+    const importers = new Map<string, Set<string>>();
+    for (const [root, owner] of modules) {
+      const stack = [root];
+      const seen = new Set(stack);
+      while (stack.length) {
+        const from = stack.pop()!;
+        for (const file of imports(from)) {
+          if (modules.has(file)) continue;
+          if (!importers.has(file)) importers.set(file, new Set());
+          importers.get(file)!.add(from);
+          if (seen.has(file)) continue;
+          seen.add(file);
+          stack.push(file);
+          if (!reachedBy.has(file)) reachedBy.set(file, new Set());
+          reachedBy.get(file)!.add(owner);
+        }
+      }
+    }
+    const candidates = [...reachedBy.keys()].filter((file) => reachedBy.get(file)!.size > 1 && !rejected.has(file));
+    const same = (a: Set<string>, b: Set<string> | undefined) => b !== undefined && a.size === b.size && [...a].every((x) => b.has(x));
+    let next = candidates.filter((file) => [...importers.get(file)!].some((from) => !same(reachedBy.get(file)!, reachedBy.get(from))));
+    // Only files behind one that cannot be shared (CommonJS) are left
+    if (next.length === 0) next = candidates;
+    if (next.length === 0) return shared;
+    for (const file of next) {
+      if (canShare(file)) shared.set(file, specOf(file));
+      else rejected.add(file);
+    }
+  }
 }
 
 /** Above this many files a used wildcard (`lucide-react/icons/*`) shares only the files imported by name */
@@ -622,7 +712,7 @@ async function buildWithBun(b: BuildInput): Promise<string> {
           build.onResolve({ filter: /^\/_nata\/deps\// }, (args) => ({ path: args.path, external: true }));
           // A relative import of a file the package also exports as another specifier. Bun keeps an
           // external's original text, so the specifier is rewritten after the build (see
-          // rewriteSiblingImports); one that would mean two different files stays bundled
+          // rewriteSiblingImports); one that would mean a second file goes through a re-export of it
           build.onResolve({ filter: /^\.\.?\// }, (args) => {
             if ((siblings.size === 0 && !perFile) || args.kind === "require-call") return undefined;
             let file: string;
@@ -636,9 +726,18 @@ async function buildWithBun(b: BuildInput): Promise<string> {
               (perFile && file.startsWith(perFile.dir + sep) ? perFile.name + "/" + relative(perFile.dir, file).split(sep).join("/") : undefined);
             if (!sibling || sibling === spec || file === entryFile) return undefined;
             const taken = siblingImports.get(args.path);
-            if (taken !== undefined && taken !== sibling) return undefined;
+            if (taken !== undefined && taken !== sibling) return { path: JSON.stringify([sibling, file]), namespace: "nata-sibling" };
             siblingImports.set(args.path, sibling);
             return { path: args.path, external: true };
+          });
+          build.onLoad({ filter: /.*/, namespace: "nata-sibling" }, (args) => {
+            const [sibling, file] = JSON.parse(args.path);
+            const url = JSON.stringify("/_nata/deps/" + sibling);
+            const { exports } = new Bun.Transpiler({ loader: "jsx" }).scan(readFileSync(file, "utf-8"));
+            return {
+              contents: `export * from ${url};\n` + (exports.includes("default") ? `export { default } from ${url};\n` : ""),
+              loader: "js",
+            };
           });
           build.onResolve({ filter: /^[^./]/ }, (args) => {
             if (args.path.startsWith("node:") || isFilePath(args.path)) return undefined;

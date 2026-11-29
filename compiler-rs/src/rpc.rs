@@ -888,8 +888,7 @@ setTimeout(() => process.exit(code), 10);
                 None if !stdout.trim().is_empty() => stdout.trim().to_string(),
                 None => "Unknown execution failure in Bun".to_string(),
             };
-            print!(
-                "{}",
+            crate::term::write_stdout(
                 crate::dev_log::render_rpc(
                     &crate::dev_log::RpcLogEntry {
                         module: &display_module,
@@ -917,8 +916,7 @@ setTimeout(() => process.exit(code), 10);
             _ => (parsed.clone(), vec![]),
         };
 
-        print!(
-            "{}",
+        crate::term::write_stdout(
             crate::dev_log::render_rpc(
                 &crate::dev_log::RpcLogEntry {
                     module: &display_module,
