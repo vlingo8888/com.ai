@@ -27,6 +27,10 @@ struct ProjectState {
     dirty: bool,
     /// Input stylesheet → built CSS
     last: Option<(String, String)>,
+    /// Resolved CSS entry (with `@import`s inlined) of `last`
+    last_resolved_css: Option<String>,
+    /// Sorted candidate token set of `last` (editing code without changing classes skips recompiling CSS)
+    last_tokens: Option<Vec<String>>,
     /// Input stylesheet → why it needs the worker
     unsupported: Option<(String, String)>,
     /// Project-relative path → (modified, size, candidates)
@@ -272,9 +276,22 @@ pub fn compile(root: &Path, entry: Option<&Path>, input: &str, minify: bool) -> 
         save_candidates(root, &state.candidates);
     }
 
+    // Fast path: edited files produced the exact same Tailwind class tokens and CSS entry, so the
+    // previously compiled stylesheet is still valid — skip recompiling Tailwind altogether.
+    if state.last_resolved_css.as_deref() == Some(resolved.css.as_str())
+        && state.last_tokens.as_deref() == Some(tokens.as_slice())
+    {
+        if let Some(css) = state.last.as_ref().filter(|(last_in, _)| last_in == input).map(|(_, css)| css.clone()) {
+            state.dirty = false;
+            return Outcome::Compiled(css);
+        }
+    }
+
     match tailwind_rs::engine::compile_stylesheet(&resolved.css, &tokens, minify) {
         Ok(css) => {
             state.last = Some((input.to_string(), css.clone()));
+            state.last_resolved_css = Some(resolved.css);
+            state.last_tokens = Some(tokens);
             state.unsupported = None;
             state.dirty = false;
             Outcome::Compiled(css)

@@ -16,19 +16,43 @@ use axum::response::{IntoResponse, Response};
 use regex::Regex;
 use serde_json::{json, Value};
 
-/// The middleware file of a project, if any
+fn dir_mtime(path: &Path) -> Option<u128> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+}
+
+/// The middleware file of a project, if any. Memoized against the mtime of `root` and `root/src`
+/// so warm requests avoid 16 `is_file()` syscalls while staying accurate if files are added/removed.
 pub fn find(root: &Path) -> Option<PathBuf> {
-    for dir in [root.to_path_buf(), root.join("src")] {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, ((Option<u128>, Option<u128>), Option<PathBuf>)>>> =
+        std::sync::OnceLock::new();
+    let src_dir = root.join("src");
+    let stamp = (dir_mtime(root), dir_mtime(&src_dir));
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((cached_stamp, found)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(root) {
+        if *cached_stamp == stamp {
+            return found.clone();
+        }
+    }
+    let mut found = None;
+    'outer: for dir in [root.to_path_buf(), src_dir] {
         for name in ["proxy", "middleware"] {
             for ext in ["ts", "js", "mjs", "tsx"] {
                 let file = dir.join(format!("{name}.{ext}"));
                 if file.is_file() {
-                    return Some(file);
+                    found = Some(file);
+                    break 'outer;
                 }
             }
         }
     }
-    None
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(root.to_path_buf(), (stamp, found.clone()));
+    found
 }
 
 #[derive(Debug, Clone)]

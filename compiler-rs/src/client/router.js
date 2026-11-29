@@ -396,13 +396,14 @@ async function onHmr(data) {
     // Server Components read the new code on the next render: refetch this page's payload
     if (server) await refresh();
     if (client && loaded) self.__NATA_REFRESH__.performReactRefresh();
-    await refreshStyles();
+    // Refresh styles in the background so rapid consecutive saves do not block the HMR queue
+    void refreshStyles();
   } else if (data.type === "reload" || data.type === "update") {
     clearBlockingErrors();
     const file = "/_bundle/" + (data.file || "");
     if ([...clientModules.keys()].some((id) => id.split("?")[0] === file)) location.reload();
     else await refresh();
-    await refreshStyles();
+    void refreshStyles();
   }
 }
 

@@ -11,11 +11,31 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 
+fn dir_mtime(path: &Path) -> Option<u128> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+}
+
 pub fn find(root: &Path) -> Option<PathBuf> {
-    ["next.config.ts", "next.config.mts", "next.config.mjs", "next.config.js", "next.config.cjs"]
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<u128>, Option<PathBuf>)>>> = OnceLock::new();
+    let stamp = dir_mtime(root);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((cached_stamp, found)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(root) {
+        if *cached_stamp == stamp {
+            return found.clone();
+        }
+    }
+    let found = ["next.config.ts", "next.config.mts", "next.config.mjs", "next.config.js", "next.config.cjs"]
         .iter()
         .map(|n| root.join(n))
-        .find(|p| p.is_file())
+        .find(|p| p.is_file());
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(root.to_path_buf(), (stamp, found.clone()));
+    found
 }
 
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<Value>>> {

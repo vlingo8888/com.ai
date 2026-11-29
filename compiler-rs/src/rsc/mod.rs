@@ -287,18 +287,25 @@ fn dev_preload_tags() -> String {
     urls.iter().map(|url| format!("<link rel=\"modulepreload\" href=\"{url}\">")).collect()
 }
 
+fn dev_module_globals(target: &str) -> &'static str {
+    static WEB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static ZALO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let slot = if target == "zalo" { &ZALO } else { &WEB };
+    slot.get_or_init(|| {
+        let import_map = serde_json::to_string(&crate::bundler::ClientTransformer::import_map("")).unwrap_or_else(|_| "{}".into());
+        // The router's imports, fetched alongside it instead of one level after another (the
+        // Zalo container loads them from the backend instead)
+        let preload = if target == "zalo" { String::new() } else { dev_preload_tags() };
+        format!("<script type=\"importmap\">{import_map}</script>{preload}<script>{WEBPACK_GLOBALS}</script>")
+    })
+}
+
 pub fn head_start(root: &Path, stylesheet_tags: &str, target: &str) -> String {
     let build = crate::build::manifest::current();
     // Production build: bundles instead of the module URLs of development (no import map)
-    let module_globals = match &build {
-        Some(manifest) => crate::build::manifest::head_globals(manifest),
-        None => {
-            let import_map = serde_json::to_string(&crate::bundler::ClientTransformer::import_map("")).unwrap_or_else(|_| "{}".into());
-            // The router's imports, fetched alongside it instead of one level after another (the
-            // Zalo container loads them from the backend instead)
-            let preload = if target == "zalo" { String::new() } else { dev_preload_tags() };
-            format!("<script type=\"importmap\">{import_map}</script>{preload}<script>{WEBPACK_GLOBALS}</script>")
-        }
+    let module_globals: std::borrow::Cow<'static, str> = match &build {
+        Some(manifest) => crate::build::manifest::head_globals(manifest).into(),
+        None => dev_module_globals(target).into(),
     };
     // Links prefetch in production, like Next.js (in development only when asked)
     let config = serde_json::to_string(&json!({ "mode": "web", "rsc": true, "origin": "", "basePath": crate::next_config::base_path(root), "prefetch": build.is_some() }))
