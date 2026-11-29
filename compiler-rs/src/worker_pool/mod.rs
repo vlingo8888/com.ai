@@ -751,6 +751,39 @@ pub async fn run(root: &Path, script: &str) -> Result<ScriptOutput, String> {
 mod tests {
     use super::recycle_limit;
 
+    /// A worker that cannot follow its input any more must exit, so the next request starts another:
+    /// left running, it looks alive and every request waits for `REQUEST_TIMEOUT`
+    #[tokio::test]
+    async fn a_worker_that_reads_a_broken_frame_is_replaced() {
+        use tokio::io::AsyncWriteExt;
+        if std::process::Command::new(crate::rpc::find_bun_bin()).arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("nata_broken_frame_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        super::run(&root, "1;").await.unwrap();
+
+        let handle = super::acquire(&root).await.unwrap().0.clone();
+        let mut frame = super::encode_frame(super::KIND_REQUEST, 1, &serde_json::json!({ "cmd": "eval" }), &[]);
+        let last = frame.len() - 1;
+        frame[last] = b'"'; // the JSON no longer parses
+        {
+            let mut stdin = handle.stdin.lock().await;
+            stdin.write_all(&frame).await.unwrap();
+            stdin.flush().await.unwrap();
+        }
+        for _ in 0..100 {
+            if !handle.is_alive() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!handle.is_alive(), "the worker kept running after a broken frame");
+        assert_eq!(super::run(&root, "console.log('alive');").await.unwrap().stdout, "alive\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn idle_workers_are_replaced_on_growth_from_their_first_measure() {
         // A worker that starts at 230MB (React + PGlite) is not replaced for being itself

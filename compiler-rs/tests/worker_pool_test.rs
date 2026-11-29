@@ -199,3 +199,102 @@ async fn react_server_layer_resolves_commonjs_with_react_server_conditions() {
     assert_eq!(ssr.stdout, "client?\n");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// A browser that goes away drops its request. While the worker is busy its stdin is full, so the
+/// frame may be half written by then: the rest must still follow, or the worker reads the next
+/// request as the end of this one and never answers again.
+#[tokio::test]
+async fn a_request_cancelled_while_it_is_sent_does_not_break_the_next_ones() {
+    if !bun_available() {
+        return;
+    }
+    let root = temp_project("cancelled");
+    worker_pool::run(&root, "1;").await.unwrap();
+
+    let busy_root = root.clone();
+    let busy = tokio::spawn(async move {
+        worker_pool::run(&busy_root, "const end = Date.now() + 1500; while (Date.now() < end); console.log('done');").await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // Much larger than a pipe buffer: the write waits for the busy worker
+    let large = format!("/*{}*/ 1;", "x".repeat(8 * 1024 * 1024));
+    let cancelled = tokio::time::timeout(std::time::Duration::from_millis(300), worker_pool::run(&root, &large)).await;
+    assert!(cancelled.is_err(), "the request should still have been in flight");
+
+    let next = tokio::time::timeout(std::time::Duration::from_secs(15), worker_pool::run(&root, "console.log('alive');"))
+        .await
+        .expect("the worker stopped answering")
+        .unwrap();
+    assert_eq!(next.stdout, "alive\n");
+    assert_eq!(busy.await.unwrap().unwrap().stdout, "done\n");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Stand-ins for `@tailwindcss/node` and `@tailwindcss/oxide`: candidates are the words of
+/// `classes.txt`, and the number of compilations is kept in `compiles.txt`
+fn fake_tailwind(root: &std::path::Path) {
+    write(root, "node_modules/@tailwindcss/node/package.json", r#"{"name":"@tailwindcss/node","version":"4.0.0","type":"module","main":"index.js"}"#);
+    write(
+        root,
+        "node_modules/@tailwindcss/node/index.js",
+        r#"
+import { readFileSync, writeFileSync, existsSync } from "fs";
+export async function compile() {
+  const n = existsSync("compiles.txt") ? Number(readFileSync("compiles.txt", "utf-8")) : 0;
+  await new Promise((r) => setTimeout(r, 100));
+  writeFileSync("compiles.txt", String(n + 1));
+  const seen = new Set();
+  return { root: null, sources: [], build(candidates) { for (const c of candidates) seen.add(c); return [...seen].map((c) => `.${c}{}`).join(""); } };
+}
+export const optimize = (code) => ({ code });
+"#,
+    );
+    write(root, "node_modules/@tailwindcss/oxide/package.json", r#"{"name":"@tailwindcss/oxide","version":"4.0.0","type":"module","main":"index.js"}"#);
+    write(
+        root,
+        "node_modules/@tailwindcss/oxide/index.js",
+        r#"
+import { readFileSync } from "fs";
+export class Scanner { scan() { return readFileSync("classes.txt", "utf-8").split(/\s+/).filter(Boolean); } }
+"#,
+    );
+}
+
+async fn worker_css(root: &std::path::Path) -> String {
+    let input = serde_json::json!({ "entry": null, "css": "@import \"tailwindcss\";" });
+    let reply = worker_pool::call(root, "css", input, Vec::new()).await.unwrap();
+    assert_eq!(reply.error(), None);
+    reply.output()["css"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn simultaneous_stylesheet_requests_compile_once() {
+    if !bun_available() {
+        return;
+    }
+    let root = temp_project("css_once");
+    fake_tailwind(&root);
+    write(&root, "classes.txt", "flex");
+    let (a, b, c) = tokio::join!(worker_css(&root), worker_css(&root), worker_css(&root));
+    assert_eq!((a.as_str(), b.as_str(), c.as_str()), (".flex{}", ".flex{}", ".flex{}"));
+    // One compilation each would leave a busy worker compiling the same file again and again
+    assert_eq!(fs::read_to_string(root.join("compiles.txt")).unwrap(), "1");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn the_stylesheet_gets_classes_added_after_it_was_compiled() {
+    if !bun_available() {
+        return;
+    }
+    let root = temp_project("css_classes");
+    fake_tailwind(&root);
+    write(&root, "classes.txt", "flex");
+    assert_eq!(worker_css(&root).await, ".flex{}");
+    // Only a source file changes, not the CSS
+    write(&root, "classes.txt", "flex grid");
+    assert_eq!(worker_css(&root).await, ".flex{}.grid{}");
+    assert_eq!(fs::read_to_string(root.join("compiles.txt")).unwrap(), "1");
+    let _ = fs::remove_dir_all(&root);
+}
