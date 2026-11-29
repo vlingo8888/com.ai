@@ -102,6 +102,15 @@ impl DevServer {
         let root_dir = state.root_dir.clone();
         // Start native file system watcher for live HMR & CSS hot reload
         crate::watcher::ProjectWatcher::start(&root_dir, state.hmr_tx.clone(), state.router.clone());
+        // Periodically trim in-memory JS body caches when idle to keep dev RSS low
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(12));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                crate::deps::evict_idle_bodies();
+            }
+        });
         // Over a tunnel every byte counts (react-dom alone is ~590 KB). Only JS and CSS are compressed:
         // streamed pages, Flight payloads and Server Action responses must keep flushing chunk by chunk.
         // Brotli's default (quality 11) costs ~1s of CPU for react-dom; quality 4 is ~50x faster and
@@ -199,9 +208,19 @@ impl DevServer {
     pub fn app(state: AppState, mode: ServeMode) -> Router {
         let mut app = Router::new()
             .route("/_next/image", get(next_image_handler))
-            .route("/_nata/fonts.css", get(|State(state): State<AppState>| async move {
-                let (css, _) = crate::font_loader::stylesheet(&state.root_dir).await;
-                ([(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], css)
+            .route("/_nata/fonts.css", get(|State(state): State<AppState>, req_headers: HeaderMap| async move {
+                let (css, version) = crate::font_loader::stylesheet(&state.root_dir).await;
+                let etag = format!("\"fonts-{version}\"");
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, "text/css; charset=utf-8".parse().unwrap());
+                headers.insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
+                if let Ok(value) = HeaderValue::from_str(&etag) {
+                    headers.insert(header::ETAG, value);
+                }
+                if req_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+                    return (StatusCode::NOT_MODIFIED, headers).into_response();
+                }
+                (StatusCode::OK, headers, css).into_response()
             }))
             .route("/_nata/fonts/{*path}", get(|State(state): State<AppState>, Path(path): Path<String>| async move {
                 crate::font_loader::serve(&state.root_dir, path.trim_start_matches('/')).await
@@ -383,18 +402,39 @@ async fn css_module_handler(State(state): State<AppState>, Path(path): Path<Stri
     }
 }
 
-/// Browser build of an npm dependency (see `deps.rs`); revalidated with an ETag naming its version
-async fn deps_handler(State(state): State<AppState>, Path(spec): Path<String>, req_headers: HeaderMap) -> impl IntoResponse {
+/// Browser build of an npm dependency (see `deps.rs`); revalidated with an ETag naming its version,
+/// or served `immutable` when the request pins `?v=<installed_version>`
+async fn deps_handler(
+    State(state): State<AppState>,
+    Path(spec): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    req_headers: HeaderMap,
+) -> impl IntoResponse {
     let spec = spec.trim_start_matches('/').trim_end_matches(".js");
-    match crate::deps::resolve(&state.root_dir, spec).await {
-        crate::deps::DepResult::Module { code, etag } => {
+    let if_none_match = req_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+    let (pkg_name, _) = crate::deps::split_specifier(spec);
+    let immutable = query.get("v").is_some_and(|v| {
+        !v.is_empty() && crate::deps::installed_version(&state.root_dir, &pkg_name).as_deref() == Some(v.as_str())
+    });
+    let cache_control = if immutable { "public, max-age=31536000, immutable" } else { "no-cache" };
+    match crate::deps::resolve_conditional(&state.root_dir, spec, if_none_match).await {
+        crate::deps::DepResult::NotModified { etag } => {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, "application/javascript; charset=utf-8".parse().unwrap());
-            headers.insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
+            headers.insert(header::CACHE_CONTROL, cache_control.parse().unwrap());
             if let Ok(value) = HeaderValue::from_str(&etag) {
                 headers.insert(header::ETAG, value);
             }
-            let not_modified = req_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str());
+            (StatusCode::NOT_MODIFIED, headers).into_response()
+        }
+        crate::deps::DepResult::Module { code, etag } => {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, "application/javascript; charset=utf-8".parse().unwrap());
+            headers.insert(header::CACHE_CONTROL, cache_control.parse().unwrap());
+            if let Ok(value) = HeaderValue::from_str(&etag) {
+                headers.insert(header::ETAG, value);
+            }
+            let not_modified = if_none_match == Some(etag.as_str());
             if not_modified {
                 return (StatusCode::NOT_MODIFIED, headers).into_response();
             }
@@ -677,9 +717,10 @@ async fn route_info_handler(
 
 async fn styles_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
 ) -> impl IntoResponse {
     // Compiled Tailwind stylesheet; with the browser fallback, the raw CSS for `text/tailwindcss`
-    let css = crate::css_compiler::stylesheet::project_stylesheet(&state.root_dir).await.style_content();
+    let (css, etag) = crate::css_compiler::stylesheet::project_stylesheet_with_etag(&state.root_dir).await;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -689,7 +730,13 @@ async fn styles_handler(
         header::CACHE_CONTROL,
         "no-cache".parse().unwrap(),
     );
-    (StatusCode::OK, headers, css).into_response()
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, value);
+    }
+    if req_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    (StatusCode::OK, headers, css.to_string()).into_response()
 }
 
 async fn favicon_handler(
@@ -1617,12 +1664,143 @@ fn build_error_module(err: &crate::swc_compiler::CompileError) -> String {
     )
 }
 
+#[derive(Clone)]
+struct CachedClientBundle {
+    absolute_path: PathBuf,
+    stamp: (u64, u128),
+    generation: u64,
+    etag: String,
+    js: axum::body::Bytes,
+}
+
+#[derive(Default)]
+struct ClientBundleCache {
+    entries: std::collections::HashMap<(PathBuf, String), CachedClientBundle>,
+    order: VecDeque<(PathBuf, String)>,
+    total_bytes: usize,
+}
+
+const MAX_CLIENT_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+static CLIENT_BUNDLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn client_bundle_cache() -> &'static std::sync::Mutex<ClientBundleCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ClientBundleCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn bundle_file_stamp(path: &std::path::Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime))
+}
+
+/// Drops all in-memory compiled client modules (e.g. when tsconfig, package.json, .env or next.config changes)
+pub fn invalidate_client_bundles() {
+    CLIENT_BUNDLE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut cache = client_bundle_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.entries.clear();
+    cache.order.clear();
+    cache.total_bytes = 0;
+}
+
+/// Drops cached client modules backed by `file` when the watcher detects an edit
+pub fn invalidate_client_bundle_file(file: &std::path::Path) {
+    let mut cache = client_bundle_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<_> = cache
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.absolute_path == file)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in keys {
+        if let Some(removed) = cache.entries.remove(&key) {
+            cache.total_bytes = cache.total_bytes.saturating_sub(removed.js.len());
+        }
+    }
+}
+
+/// Pre-compiles a changed client module into the in-memory bundle cache (called by the file
+/// watcher right before emitting an HMR update so the browser's fetch hits RAM immediately)
+pub fn prewarm_client_bundle(root: &std::path::Path, file: &std::path::Path) {
+    if !crate::module_graph::rsc_enabled() {
+        return;
+    }
+    let Some(stamp) = bundle_file_stamp(file) else { return };
+    let Ok(content) = std::fs::read_to_string(file) else { return };
+    let generation = CLIENT_BUNDLE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let Ok(compiled) = crate::module_graph::compile(root, file, crate::resolver::Layer::Client, &content) else {
+        return;
+    };
+    let js = crate::resolver::ImportResolver::soften_remote_named_imports(&compiled.code);
+    let etag = format!("\"{}\"", &blake3::hash(js.as_bytes()).to_hex()[..16]);
+    let rel = crate::swc_compiler::module::relative(root, file);
+    cache_client_bundle(
+        (root.to_path_buf(), rel),
+        CachedClientBundle {
+            absolute_path: file.to_path_buf(),
+            stamp,
+            generation,
+            etag,
+            js: axum::body::Bytes::from(js),
+        },
+    );
+}
+
+fn cache_client_bundle(key: (PathBuf, String), entry: CachedClientBundle) {
+    if entry.js.len() > MAX_CLIENT_BUNDLE_BYTES {
+        return;
+    }
+    let mut cache = client_bundle_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = cache.entries.remove(&key) {
+        cache.total_bytes = cache.total_bytes.saturating_sub(old.js.len());
+    }
+    while cache.total_bytes + entry.js.len() > MAX_CLIENT_BUNDLE_BYTES {
+        let Some(oldest) = cache.order.pop_front() else { break };
+        if let Some(old) = cache.entries.remove(&oldest) {
+            cache.total_bytes = cache.total_bytes.saturating_sub(old.js.len());
+        }
+    }
+    cache.total_bytes += entry.js.len();
+    cache.entries.insert(key.clone(), entry);
+    cache.order.push_back(key);
+}
+
 async fn bundle_handler(
     State(state): State<AppState>,
     Path(path): Path<String>,
     request_headers: HeaderMap,
 ) -> impl IntoResponse {
     let clean_path = path.trim_start_matches('/');
+    let rsc = crate::module_graph::rsc_enabled();
+    let if_none_match = request_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+
+    // Fast path: serve unchanged compiled client modules directly from bounded RAM cache (zero
+    // tsconfig parse, zero disk read, zero redb lookup, zero JSON deserialization, zero blake3)
+    if rsc {
+        let generation = CLIENT_BUNDLE_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let cache_key = (state.root_dir.clone(), clean_path.to_string());
+        let hit = {
+            let cache = client_bundle_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.entries.get(&cache_key).cloned()
+        };
+        if let Some(entry) = hit {
+            if entry.generation == generation && bundle_file_stamp(&entry.absolute_path) == Some(entry.stamp) {
+                let mut js_headers = HeaderMap::new();
+                js_headers.insert(header::CONTENT_TYPE, "application/javascript; charset=utf-8".parse().unwrap());
+                js_headers.insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
+                js_headers.insert(header::ETAG, entry.etag.parse().unwrap());
+                if if_none_match == Some(entry.etag.as_str()) {
+                    return (StatusCode::NOT_MODIFIED, js_headers).into_response();
+                }
+                return (StatusCode::OK, js_headers, entry.js).into_response();
+            }
+        }
+    }
+
     let tsconfig = crate::resolver::TsConfig::load_from_dir(&state.root_dir);
 
     match crate::resolver::PathResolver::resolve_file_with_config(&state.root_dir, clean_path, &tsconfig) {
@@ -1632,7 +1810,9 @@ async fn bundle_handler(
                 js_headers.insert(header::CONTENT_TYPE, "application/javascript; charset=utf-8".parse().unwrap());
                 js_headers.insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
 
-                if crate::module_graph::rsc_enabled() {
+                if rsc {
+                    let generation = CLIENT_BUNDLE_GEN.load(std::sync::atomic::Ordering::Acquire);
+                    let stamp = bundle_file_stamp(&resolved.absolute_path);
                     // SWC (on a cache miss) and the cache lookup are CPU work: off the request threads
                     let (root, file) = (state.root_dir.clone(), resolved.absolute_path.clone());
                     let compiled = crate::platform::spawn_blocking(move || {
@@ -1647,12 +1827,25 @@ async fn bundle_handler(
                         Ok(js) => {
                             // A reload revalidates every module: unchanged ones answer 304 without a body
                             let etag = format!("\"{}\"", &blake3::hash(js.as_bytes()).to_hex()[..16]);
-                            let fresh = request_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str());
+                            let js_bytes = axum::body::Bytes::from(js);
+                            if let Some(stamp) = stamp {
+                                cache_client_bundle(
+                                    (state.root_dir.clone(), clean_path.to_string()),
+                                    CachedClientBundle {
+                                        absolute_path: resolved.absolute_path.clone(),
+                                        stamp,
+                                        generation,
+                                        etag: etag.clone(),
+                                        js: js_bytes.clone(),
+                                    },
+                                );
+                            }
+                            let fresh = if_none_match == Some(etag.as_str());
                             js_headers.insert(header::ETAG, etag.parse().unwrap());
                             if fresh {
                                 return (StatusCode::NOT_MODIFIED, js_headers).into_response();
                             }
-                            (StatusCode::OK, js_headers, js).into_response()
+                            (StatusCode::OK, js_headers, js_bytes).into_response()
                         }
                         Err(err) => {
                             crate::term::error(&err.location(), Some(&err.message), Some(&err.frame));

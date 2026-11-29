@@ -98,15 +98,30 @@ fn query_json(query: &str) -> Value {
     Value::Object(map)
 }
 
+fn canonical_cached(path: &Path) -> PathBuf {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, PathBuf>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+        return hit.clone();
+    }
+    let resolved = crate::rpc::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 2048 {
+        map.clear();
+    }
+    map.insert(path.to_path_buf(), resolved.clone());
+    resolved
+}
+
 fn abs(root: &Path, p: &Path) -> PathBuf {
     let joined = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
-    crate::rpc::canonicalize(&joined).unwrap_or(joined)
+    canonical_cached(&joined)
 }
 
 /// The route as the worker's `buildModel` takes it: segment files as versioned `rsc:` specifiers,
 /// with the parallel slots of each layout and, for client navigations, intercepting routes applied
 pub fn route_input(root: &Path, req: &PageRequest) -> Value {
-    let root_c = crate::rpc::canonicalize(&root).unwrap_or_else(|_| root.to_path_buf());
+    let root_c = canonical_cached(root);
     let app_dir = ["app", "src/app"].iter().map(|d| root_c.join(d)).find(|d| d.is_dir()).unwrap_or_else(|| root_c.join("app"));
     let graph = crate::module_graph::for_root(root);
     let graph = graph.read().unwrap_or_else(|e| e.into_inner());

@@ -1,8 +1,18 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::UNIX_EPOCH,
 };
+
+type FileStamp = Option<(u64, u128)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TsConfigRaw {
@@ -45,24 +55,33 @@ impl TsConfig {
         }
     }
 
-    /// Loads and parses `tsconfig.json` or `jsconfig.json` from a workspace root directory
+    /// Loads and parses `tsconfig.json` or `jsconfig.json` from a workspace root directory.
+    /// Memoized per root directory and invalidated automatically when either file's size or mtime changes.
     pub fn load_from_dir<P: AsRef<Path>>(root_dir: P) -> Self {
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, FileStamp, TsConfig)>>> = OnceLock::new();
         let root = root_dir.as_ref();
         let tsconfig_cand = root.join("tsconfig.json");
-        if tsconfig_cand.exists() {
-            if let Ok(content) = std::fs::read_to_string(&tsconfig_cand) {
-                return Self::parse(&content);
-            }
-        }
-
         let jsconfig_cand = root.join("jsconfig.json");
-        if jsconfig_cand.exists() {
-            if let Ok(content) = std::fs::read_to_string(&jsconfig_cand) {
-                return Self::parse(&content);
+        let ts_stamp = file_stamp(&tsconfig_cand);
+        let js_stamp = file_stamp(&jsconfig_cand);
+
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some((cached_ts, cached_js, config)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(root) {
+            if *cached_ts == ts_stamp && *cached_js == js_stamp {
+                return config.clone();
             }
         }
 
-        Self::default_fallback()
+        let parsed = if ts_stamp.is_some() {
+            std::fs::read_to_string(&tsconfig_cand).map(|c| Self::parse(&c)).unwrap_or_else(|_| Self::default_fallback())
+        } else if js_stamp.is_some() {
+            std::fs::read_to_string(&jsconfig_cand).map(|c| Self::parse(&c)).unwrap_or_else(|_| Self::default_fallback())
+        } else {
+            Self::default_fallback()
+        };
+
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(root.to_path_buf(), (ts_stamp, js_stamp, parsed.clone()));
+        parsed
     }
 
     /// Parses tsconfig JSON string, supporting JSON with comments (JSONC)

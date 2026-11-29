@@ -95,8 +95,12 @@ async fn spawn(root: &Path) -> Result<BundlerProcess, String> {
     // for its packages within a second or two, and a later request starts it again
     let idle_ms = std::env::var("COM_DEPS_IDLE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(5) * 1000;
     // Packages bundled at a time (`COM_DEPS_CONCURRENCY`): three in the browser, where every bundle
-    // holds esbuild-wasm's memory in the same tab (phones set one); four natively
-    let default_concurrency = if cfg!(target_arch = "wasm32") { 3 } else { 4 };
+    // holds esbuild-wasm's memory in the same tab (phones set one); scaled to cores (4..=8) natively
+    let default_concurrency = if cfg!(target_arch = "wasm32") {
+        3
+    } else {
+        std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4).clamp(4, 8)
+    };
     let concurrency = std::env::var("COM_DEPS_CONCURRENCY").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0).unwrap_or(default_concurrency);
     let script = format!(
         "import {{ serveBundler }} from {};\nawait serveBundler({{ idleMs: {idle_ms}, concurrency: {concurrency} }});\n",

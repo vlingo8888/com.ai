@@ -476,10 +476,9 @@ export async function devCommand(options: DevOptions = {}) {
   if (!existsSync(typesPath)) {
     const dbUrl = process.env.DATABASE_URL || process.env.POSTGRES_URL;
     if (dbUrl && dbStatus.isLive) {
-      try {
-        const { introspectAndGenerateSchema } = await import("./db");
-        await introspectAndGenerateSchema(projectDir, dbUrl);
-      } catch {}
+      void import("./db")
+        .then(({ introspectAndGenerateSchema }) => introspectAndGenerateSchema(projectDir, dbUrl))
+        .catch(() => {});
     }
   }
 

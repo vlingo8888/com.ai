@@ -76,6 +76,7 @@ pub fn invalidate(root: &Path, files: &[PathBuf]) {
             continue;
         }
         state.dirty = true;
+        super::stylesheet::invalidate_dev_cache(root);
         let known = state.listing.as_ref().is_some_and(|l| l.css.iter().chain(&l.others).any(|(r, _)| *r == rel));
         if folder || !known || !file.is_file() {
             state.listing = None;

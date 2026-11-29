@@ -299,6 +299,14 @@ function addSharedFiles(entries: Map<string, string>, name: string, pkgDir: stri
   for (const [file, spec] of shared) entries.set(file, spec);
 }
 
+/**
+ * Above this many internal shared files, do not split them into separate `/_nata/deps/...` modules:
+ * barrel icon packs (`lucide-react`, `@phosphor-icons/react`) have two entry points (`.` and `./icons`
+ * or `./dist/ssr`) that both reach 1,500+ icon files; turning every icon into its own module forces the
+ * browser and prefetcher to bundle and fetch thousands of files before the page can hydrate.
+ */
+const SHARED_FILES_LIMIT = 300;
+
 function findSharedFiles(entries: Map<string, string>, name: string, pkgDir: string): Map<string, string> {
   const transpiler = new Bun.Transpiler({ loader: "jsx" });
   const importsOf = new Map<string, string[]>();
@@ -357,6 +365,7 @@ function findSharedFiles(entries: Map<string, string>, name: string, pkgDir: str
     // Only files behind one that cannot be shared (CommonJS) are left
     if (next.length === 0) next = candidates;
     if (next.length === 0) return shared;
+    if (shared.size + next.length > SHARED_FILES_LIMIT) return new Map();
     for (const file of next) {
       if (canShare(file)) shared.set(file, specOf(file));
       else rejected.add(file);

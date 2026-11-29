@@ -64,7 +64,7 @@ pub struct ProjectWatcher;
 impl ProjectWatcher {
     /// A save (one file, or a few: editors write a temporary file and rename it) is applied once
     /// changes have been quiet this long
-    const QUIET_EDIT: Duration = Duration::from_millis(20);
+    const QUIET_EDIT: Duration = Duration::from_millis(10);
     /// Bulk writes (plugin install, git checkout, codegen) must be quiet this long before a batch is
     /// applied: applying them mid-write restarted the worker, rescanned routes and reloaded the browser
     /// again and again
@@ -233,6 +233,16 @@ impl ProjectWatcher {
                         let module = if is_css || !crate::module_graph::rsc_enabled() { None } else { Self::hmr_module(&canon_root, &path) };
                         let event_type = if is_css { "css" } else if module.is_some() { "update" } else { "reload" };
 
+                        // Pre-compile edited client modules before the browser fetches them so the
+                        // HMR import hits the in-memory bundle cache immediately (~0.06ms)
+                        if module.as_ref().is_some_and(|m| m.client) {
+                            let (root_buf, file_buf) = (canon_root.clone(), path.clone());
+                            let _ = crate::platform::spawn_blocking(move || {
+                                crate::server::prewarm_client_bundle(&root_buf, &file_buf);
+                            })
+                            .await;
+                        }
+
                         let hmr_payload = HmrMessage {
                             event_type: event_type.to_string(),
                             file: rel_path.clone(),
@@ -274,6 +284,7 @@ impl ProjectWatcher {
             if name.starts_with(".env") || name.starts_with("next.config.") || matches!(name, "package.json" | "tsconfig.json" | "jsconfig.json") {
                 // Resolution may change (paths, installed packages)
                 crate::resolver::oxc::invalidate(root);
+                crate::server::invalidate_client_bundles();
                 restart = true;
                 continue;
             }
@@ -305,6 +316,7 @@ impl ProjectWatcher {
             });
             if !unchanged {
                 graph.invalidate(&file);
+                crate::server::invalidate_client_bundle_file(&file);
                 crate::cache_store::for_root(root).lock().unwrap_or_else(|e| e.into_inner()).invalidate_code();
             }
         }

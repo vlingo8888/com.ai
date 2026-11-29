@@ -10,9 +10,19 @@
 //!   external and points back to `/_nata/deps/...`, so each package (React especially) exists once.
 //! - If the package cannot be installed (offline, unknown name) the request falls back to esm.sh.
 
-use std::collections::{HashMap, HashSet};
+use axum::body::Bytes;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
+
+type FileStamp = (u64, u128);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime))
+}
 
 /// `@scope/pkg/sub/path` -> (`@scope/pkg`, `sub/path`)
 pub fn split_specifier(spec: &str) -> (String, String) {
@@ -42,9 +52,25 @@ pub fn is_valid_specifier(spec: &str) -> bool {
 }
 
 pub fn installed_version(root: &Path, name: &str) -> Option<String> {
-    let manifest = std::fs::read_to_string(crate::store::packages_dir(root).join(name).join("package.json")).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&manifest).ok()?;
-    json.get("version")?.as_str().map(|v| v.to_string())
+    static VERSIONS: OnceLock<Mutex<HashMap<PathBuf, (Option<FileStamp>, Option<String>)>>> = OnceLock::new();
+    let pkg_json = crate::store::packages_dir(root).join(name).join("package.json");
+    let stamp = file_stamp(&pkg_json);
+    let cache = VERSIONS.get_or_init(Default::default);
+    if let Some((cached_stamp, version)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&pkg_json) {
+        if *cached_stamp == stamp {
+            return version.clone();
+        }
+    }
+    let version = if stamp.is_some() {
+        std::fs::read_to_string(&pkg_json)
+            .ok()
+            .and_then(|manifest| serde_json::from_str::<serde_json::Value>(&manifest).ok())
+            .and_then(|json| json.get("version")?.as_str().map(|v| v.to_string()))
+    } else {
+        None
+    };
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(pkg_json, (stamp, version.clone()));
+    version
 }
 
 /// Bumped whenever the bundler's output changes, so bundles cached by an older engine are rebuilt
@@ -266,16 +292,77 @@ pub fn deps_node_env() -> &'static str {
 
 pub enum DepResult {
     /// Bundled module source plus an ETag for conditional requests
-    Module { code: String, etag: String },
+    Module { code: Bytes, etag: String },
+    /// Client already has the current bundle (`If-None-Match` matched)
+    NotModified { etag: String },
     /// Package unavailable locally: redirect the browser here
     Fallback(String),
     Error(String),
 }
 
+/// Bounded in-memory cache of bundled dependencies:
+/// - `etags` stores only `(stamp, etag)` (~64 bytes/entry) so `304 Not Modified` checks avoid reading
+///   and hashing large bundles (e.g. `react-dom` ~590 KB) from disk.
+/// - `bodies` caches hot bundle bytes up to `MAX_BODY_BYTES` (4 MB) for zero-copy `200 OK` responses.
+#[derive(Default)]
+struct DepMemCache {
+    etags: HashMap<PathBuf, (FileStamp, String)>,
+    bodies: HashMap<PathBuf, (FileStamp, Bytes)>,
+    order: VecDeque<PathBuf>,
+    total_bytes: usize,
+}
+
+const MAX_DEP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+fn dep_mem_cache() -> &'static Mutex<DepMemCache> {
+    static CACHE: OnceLock<Mutex<DepMemCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Drops cached dependency JS bodies when the dev server is idle to free RAM while keeping the tiny
+/// `etags` map (~64 bytes/entry) so `304 Not Modified` revalidations stay instant.
+pub fn evict_idle_bodies() {
+    let mut cache = dep_mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.bodies.clear();
+    cache.order.clear();
+    cache.total_bytes = 0;
+}
+
+/// Per-output-file lock to coalesce concurrent bundle requests for the same dependency
+fn bundle_locks() -> &'static Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(Default::default)
+}
+
+fn cache_dep_entry(path: &Path, stamp: FileStamp, etag: &str, bytes: Bytes) {
+    let mut cache = dep_mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.etags.insert(path.to_path_buf(), (stamp, etag.to_string()));
+    if bytes.len() <= MAX_DEP_BODY_BYTES {
+        if let Some((_, old)) = cache.bodies.remove(path) {
+            cache.total_bytes = cache.total_bytes.saturating_sub(old.len());
+        }
+        while cache.total_bytes + bytes.len() > MAX_DEP_BODY_BYTES {
+            let Some(oldest) = cache.order.pop_front() else { break };
+            if let Some((_, old)) = cache.bodies.remove(&oldest) {
+                cache.total_bytes = cache.total_bytes.saturating_sub(old.len());
+            }
+        }
+        cache.total_bytes += bytes.len();
+        cache.bodies.insert(path.to_path_buf(), (stamp, bytes));
+        cache.order.push_back(path.to_path_buf());
+    }
+}
+
 /// Produces the browser module for `spec`, building and caching it on first request
 /// A browser request for `/_nata/deps/<spec>` (see `resolve_with`)
 pub async fn resolve(root: &Path, spec: &str) -> DepResult {
-    resolve_with(root, spec, Request::Browser).await
+    resolve_with(root, spec, Request::Browser, None).await
+}
+
+/// Like `resolve`, returning `DepResult::NotModified` without reading or hashing the bundle when
+/// `if_none_match` matches the cached ETag for the current file stamp.
+pub async fn resolve_conditional(root: &Path, spec: &str, if_none_match: Option<&str>) -> DepResult {
+    resolve_with(root, spec, Request::Browser, if_none_match).await
 }
 
 /// Who asks for a bundle: the browser (first in the bundler's queue, may install the package, is
@@ -286,7 +373,7 @@ enum Request {
     Prefetch,
 }
 
-async fn resolve_with(root: &Path, spec: &str, request: Request) -> DepResult {
+async fn resolve_with(root: &Path, spec: &str, request: Request, if_none_match: Option<&str>) -> DepResult {
     if !is_valid_specifier(spec) {
         return DepResult::Error(format!("Invalid package specifier: {spec}"));
     }
@@ -309,12 +396,66 @@ async fn resolve_with(root: &Path, spec: &str, request: Request) -> DepResult {
     // Production builds (smaller, no dev warnings) are cached apart from development ones
     let cache_version = if node_env == "production" { format!("{version}-prod") } else { version.clone() };
     let out_file = cache_path(root, spec, &cache_version);
-    if let Ok(code) = std::fs::read_to_string(&out_file) {
-        if request == Request::Browser {
-            remember_spec(root, spec);
+    if let Some(stamp) = file_stamp(&out_file) {
+        // Fast path: serve 304 or cached Bytes straight from RAM without reading/hashing the file
+        let cached = {
+            let cache = dep_mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let etag = cache.etags.get(&out_file).filter(|(s, _)| *s == stamp).map(|(_, e)| e.clone());
+            let body = if etag.as_deref() == if_none_match {
+                None
+            } else {
+                cache.bodies.get(&out_file).filter(|(s, _)| *s == stamp).map(|(_, b)| b.clone())
+            };
+            (etag, body)
+        };
+        if let Some(etag) = cached.0 {
+            if if_none_match == Some(etag.as_str()) {
+                return DepResult::NotModified { etag };
+            }
+            if let Some(code) = cached.1 {
+                if request == Request::Browser {
+                    remember_spec(root, spec);
+                }
+                return DepResult::Module { etag, code };
+            }
         }
-        prefetch_imports(root, spec, &code);
-        return DepResult::Module { etag: content_etag(&code), code };
+        if let Ok(code) = std::fs::read_to_string(&out_file) {
+            if request == Request::Browser {
+                remember_spec(root, spec);
+            }
+            prefetch_imports(root, spec, &code);
+            let etag = content_etag(&code);
+            let bytes = Bytes::from(code);
+            cache_dep_entry(&out_file, stamp, &etag, bytes.clone());
+            if if_none_match == Some(etag.as_str()) {
+                return DepResult::NotModified { etag };
+            }
+            return DepResult::Module { etag, code: bytes };
+        }
+    }
+
+    // Coalesce concurrent requests for the same unbundled dependency so only one bundle job runs
+    let bundle_lock = bundle_locks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(out_file.clone())
+        .or_default()
+        .clone();
+    let _bundle_guard = bundle_lock.lock().await;
+    if let Some(stamp) = file_stamp(&out_file) {
+        if let Ok(code) = std::fs::read_to_string(&out_file) {
+            if request == Request::Browser {
+                remember_spec(root, spec);
+            }
+            prefetch_imports(root, spec, &code);
+            let etag = content_etag(&code);
+            let bytes = Bytes::from(code);
+            cache_dep_entry(&out_file, stamp, &etag, bytes.clone());
+            if if_none_match == Some(etag.as_str()) {
+                return DepResult::NotModified { etag };
+            }
+            return DepResult::Module { etag, code: bytes };
+        }
     }
 
     let started = std::time::Instant::now();
@@ -370,7 +511,12 @@ async fn resolve_with(root: &Path, spec: &str, request: Request) -> DepResult {
                 remember_spec(root, spec);
             }
             prefetch_imports(root, spec, &code);
-            DepResult::Module { etag: content_etag(&code), code }
+            let etag = content_etag(&code);
+            let bytes = Bytes::from(code);
+            if let Some(stamp) = file_stamp(&out_file) {
+                cache_dep_entry(&out_file, stamp, &etag, bytes.clone());
+            }
+            DepResult::Module { etag, code: bytes }
         }
         Err(_) => DepResult::Error(format!("Could not bundle {spec}:\n{}", errors.trim())),
     }
@@ -457,11 +603,12 @@ fn prefetch_imports(root: &Path, spec: &str, code: &str) {
 fn prefetch_limiter() -> &'static tokio::sync::Semaphore {
     static LIMITER: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
     LIMITER.get_or_init(|| {
+        let default_concurrency = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 8);
         let concurrency = std::env::var("COM_DEPS_CONCURRENCY")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|n| *n > 0)
-            .unwrap_or(4);
+            .unwrap_or(default_concurrency);
         tokio::sync::Semaphore::new(concurrency)
     })
 }
@@ -481,7 +628,7 @@ pub fn prefetch(root: &Path, specs: Vec<String>) {
         // Boxed: `resolve_with` spawns this future, which runs `resolve_with`
         let task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
             let _permit = prefetch_limiter().acquire().await;
-            let _ = resolve_with(&root, &spec, Request::Prefetch).await;
+            let _ = resolve_with(&root, &spec, Request::Prefetch, None).await;
             prefetch_state().lock().unwrap_or_else(|e| e.into_inner()).1.remove(&key);
         });
         tokio::spawn(task);

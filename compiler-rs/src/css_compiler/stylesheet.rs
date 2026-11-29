@@ -113,12 +113,77 @@ fn warn_once(root: &Path, message: &str) {
     }
 }
 
-/// `<head>` tags of the project stylesheet. Under `com start` they are built once per build, not
-/// copied (and escaped) again for every rendered page.
+#[derive(Clone)]
+struct DevStylesheetCacheEntry {
+    entry_path: Option<PathBuf>,
+    entry_stamp: Option<(u64, u128)>,
+    css: std::sync::Arc<str>,
+    head_tags: std::sync::Arc<str>,
+    is_compiled: bool,
+    etag: String,
+}
+
+fn dev_stylesheet_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, DevStylesheetCacheEntry>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, DevStylesheetCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn css_key(root: &Path) -> PathBuf {
+    crate::rpc::canonicalize(&root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn css_file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime))
+}
+
+/// Clears the in-memory dev stylesheet cache when a CSS or scannable source file changes
+pub fn invalidate_dev_cache(root: &Path) {
+    dev_stylesheet_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&css_key(root));
+}
+
+fn cached_dev_entry(root: &Path) -> Option<DevStylesheetCacheEntry> {
+    let entry = dev_stylesheet_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&css_key(root)).cloned()?;
+    let current_stamp = entry.entry_path.as_deref().and_then(css_file_stamp);
+    if current_stamp == entry.entry_stamp {
+        Some(entry)
+    } else {
+        None
+    }
+}
+
+/// Returns `(css, etag)` for `/_nata/styles.css`, hitting the dev cache when unchanged
+pub async fn project_stylesheet_with_etag(root: &Path) -> (std::sync::Arc<str>, String) {
+    if let Some(entry) = cached_dev_entry(root) {
+        return (entry.css, entry.etag);
+    }
+    let sheet = project_stylesheet(root).await;
+    if let Some(entry) = cached_dev_entry(root) {
+        return (entry.css, entry.etag);
+    }
+    let content: std::sync::Arc<str> = sheet.style_content().into();
+    let etag = format!("\"{}\"", &blake3::hash(content.as_bytes()).to_hex()[..16]);
+    (content, etag)
+}
+
+/// `<head>` tags of the project stylesheet. Cached in both `com start` and `com dev` (invalidated
+/// by the watcher on any CSS or scannable file change) so warm SSR requests do zero disk I/O or escaping.
 pub async fn project_head_tags(root: &Path) -> std::sync::Arc<str> {
     static BUILT: Mutex<Option<(std::sync::Arc<str>, std::sync::Arc<str>)>> = Mutex::new(None);
     let Some(css) = crate::build::manifest::styles(root) else {
-        return project_stylesheet(root).await.head_tags().into();
+        if let Some(entry) = cached_dev_entry(root) {
+            return entry.head_tags;
+        }
+        let sheet = project_stylesheet(root).await;
+        if let Some(entry) = cached_dev_entry(root) {
+            return entry.head_tags;
+        }
+        return sheet.head_tags().into();
     };
     let mut built = BUILT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((source, tags)) = built.as_ref() {
@@ -131,11 +196,36 @@ pub async fn project_head_tags(root: &Path) -> std::sync::Arc<str> {
     tags
 }
 
+fn store_dev_cache(root: &Path, entry_path: Option<PathBuf>, sheet: &Stylesheet) {
+    let entry_stamp = entry_path.as_deref().and_then(css_file_stamp);
+    let content = sheet.style_content();
+    let etag = format!("\"{}\"", &blake3::hash(content.as_bytes()).to_hex()[..16]);
+    let head_tags: std::sync::Arc<str> = sheet.head_tags().into();
+    dev_stylesheet_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        css_key(root),
+        DevStylesheetCacheEntry {
+            entry_path,
+            entry_stamp,
+            css: content.into(),
+            head_tags,
+            is_compiled: sheet.is_compiled(),
+            etag,
+        },
+    );
+}
+
 /// The compiled project stylesheet (or the browser fallback)
 pub async fn project_stylesheet(root: &Path) -> Stylesheet {
     // `com start`: compiled (and minified) by `com build`, Tailwind is not needed at runtime
     if let Some(css) = crate::build::manifest::styles(root) {
         return Stylesheet::Compiled(css.to_string());
+    }
+    if let Some(entry) = cached_dev_entry(root) {
+        return if entry.is_compiled {
+            Stylesheet::Compiled(entry.css.to_string())
+        } else {
+            Stylesheet::Browser(entry.css.to_string())
+        };
     }
     let entry = find_entry(root);
     let legacy_css = || super::CssCompiler::find_and_load_custom_css(root);
@@ -148,7 +238,11 @@ pub async fn project_stylesheet(root: &Path) -> Stylesheet {
         let minify = crate::mode::is_production();
         let outcome = crate::platform::spawn_blocking(move || super::tailwind_native::compile(&root_buf, entry_buf.as_deref(), &input_buf, minify)).await;
         match outcome {
-            Ok(super::tailwind_native::Outcome::Compiled(css)) => return Stylesheet::Compiled(css),
+            Ok(super::tailwind_native::Outcome::Compiled(css)) => {
+                let sheet = Stylesheet::Compiled(css);
+                store_dev_cache(root, entry, &sheet);
+                return sheet;
+            }
             Ok(super::tailwind_native::Outcome::Failed(err)) => {
                 crate::term::error("Could not compile the stylesheet", Some(&err), None);
                 return Stylesheet::Browser(legacy_css());
@@ -162,7 +256,11 @@ pub async fn project_stylesheet(root: &Path) -> Stylesheet {
         return Stylesheet::Browser(legacy_css());
     }
     match compile_in_worker(root, &entry, &input).await {
-        Ok(css) => Stylesheet::Compiled(css),
+        Ok(css) => {
+            let sheet = Stylesheet::Compiled(css);
+            store_dev_cache(root, entry, &sheet);
+            sheet
+        }
         Err(err) if err.contains("TAILWIND_MISSING") => {
             if crate::deps::ensure_dev_packages(root, TAILWIND_PACKAGES).await {
                 if let Ok(css) = compile_in_worker(root, &entry, &input).await {
