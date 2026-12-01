@@ -439,7 +439,9 @@ function createDbInstance(): Kysely<any> {
       async executeQuery<R>(compiledQuery: CompiledQuery): Promise<KyselyQueryResult<R>> {
         await ensureSchema();
         const { sql: sqlStr, parameters } = compiledQuery;
-        const res: any = await getPglite().query(sqlStr, parameters as unknown[]);
+        // @pglite/core's query() returns only rows: Kysely would report 0 updated rows. query2() has the count.
+        const pg: any = getPglite();
+        const res: any = pg.query2 ? await pg.query2(sqlStr, parameters as unknown[]) : await pg.query(sqlStr, parameters as unknown[]);
         const rows = (Array.isArray(res?.rows) ? res.rows : (Array.isArray(res) ? res : [])) as R[];
         return {
           rows,

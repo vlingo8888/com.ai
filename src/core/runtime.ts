@@ -271,7 +271,10 @@ function createDbInstance(): Kysely<any> {
         return { rows: [] };
       }
       const { sql: sqlStr, parameters } = compiledQuery;
-      const res: any = await pgliteInstance.query(sqlStr, parameters as unknown[]);
+      // @pglite/core's query() returns only rows: Kysely would report 0 updated rows. query2() has the count.
+      const res: any = pgliteInstance.query2
+        ? await pgliteInstance.query2(sqlStr, parameters as unknown[])
+        : await pgliteInstance.query(sqlStr, parameters as unknown[]);
       const rows = (Array.isArray(res?.rows) ? res.rows : (Array.isArray(res) ? res : [])) as R[];
       const numAffectedRows = res?.rowCount !== undefined ? BigInt(res.rowCount) : (res?.affectedRows !== undefined ? BigInt(res.affectedRows) : (Array.isArray(res) ? BigInt(res.length) : undefined));
       return {

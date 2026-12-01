@@ -258,14 +258,15 @@ describe("schema.sql loader", () => {
 });
 
 describe("com test", () => {
-  const run = async (schema: string) => {
+  const run = async (schema: string, test?: string) => {
     const dir = tempDir();
     writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "t", private: true, dependencies: { kysely: "*" } }));
     writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { paths: { core: ["./.nata/core.ts"] } } }));
     writeFileSync(path.join(dir, "schema.sql"), schema);
     writeFileSync(
       path.join(dir, "a.test.ts"),
-      `import { expect, it } from "bun:test";
+      test ??
+        `import { expect, it } from "bun:test";
        import { db, sql } from "core";
        it("expects a rejected query", async () => {
          let rejected = false;
@@ -285,6 +286,24 @@ describe("com test", () => {
     expect(output).toContain("schema.sql");
     expect(output).toContain("Stopped: the test database is incomplete");
     expect(code).not.toBe(0);
+  }, 60_000);
+
+  it("tells Kysely how many rows changed", async () => {
+    const { code, output } = await run(
+      "CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER);",
+      `import { expect, it } from "bun:test";
+       import { db } from "core";
+       it("counts", async () => {
+         await db.insertInto("items").values([{ id: 1, n: 1 }, { id: 2, n: 1 }]).execute();
+         expect((await db.updateTable("items").set({ n: 2 }).executeTakeFirst()).numUpdatedRows).toBe(2n);
+         expect((await db.updateTable("items").set({ n: 3 }).where("id", "=", 99).executeTakeFirst()).numUpdatedRows).toBe(0n);
+         expect((await db.deleteFrom("items").where("id", "=", 1).executeTakeFirst()).numDeletedRows).toBe(1n);
+         expect(await db.selectFrom("items").selectAll().execute()).toEqual([{ id: 2, n: 2 }]);
+         expect(await db.updateTable("items").set({ n: 4 }).returning("n").execute()).toEqual([{ n: 4 }]);
+       });`,
+    );
+    expect(output).not.toContain("(fail)");
+    expect(code).toBe(0);
   }, 60_000);
 
   it("runs normally with a valid schema.sql", async () => {

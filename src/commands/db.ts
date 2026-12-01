@@ -634,10 +634,10 @@ export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema>
         foreignKey: fk,
       };
 
-      if (!tablesMap.has(col.table_name)) {
-        tablesMap.set(col.table_name, []);
-      }
-      tablesMap.get(col.table_name)!.push(colMeta);
+      // information_schema.columns also lists views, and on cloud databases the engine's own catalog tables:
+      // only what information_schema.tables calls a table is one. Catalog columns can be listed twice, too.
+      const columns = tablesMap.get(col.table_name);
+      if (columns && !columns.some((c) => c.name === colMeta.name)) columns.push(colMeta);
     }
 
     const tables: TableMeta[] = [];
