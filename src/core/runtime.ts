@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join, relative, sep } from "path";
 import { packagesDir } from "../store";
+import { SCHEMA_SQL_RUNTIME } from "./schema-sql";
 
 /**
  * Generates the .nata/core.ts source code with automatic in-memory mockDB
@@ -18,7 +19,7 @@ export function generateCoreRuntimeCode(): string {
   type CompiledQuery,
   sql,
 } from "kysely";
-import { existsSync, readFileSync } from "fs";
+import { existsSync } from "fs";
 import { join } from "path";
 
 export { sql };
@@ -158,6 +159,8 @@ function serialDefaults(ddl: string): string {
   );
 }
 
+${SCHEMA_SQL_RUNTIME}
+
 function createDbInstance(): Kysely<any> {
   const isTestMode = process.env.NODE_ENV === "test" || process.env.COM_TEST === "true";
   const dbUrl = !isTestMode ? (process.env.DATABASE_URL || process.env.POSTGRES_URL) : null;
@@ -235,31 +238,22 @@ function createDbInstance(): Kysely<any> {
       join(process.cwd(), "core", "database", "00_base_schema.sql"),
     ].filter(Boolean) as string[];
 
-    for (const sp of candidatePaths) {
-      if (existsSync(sp)) {
-        try {
-          const ddl = readFileSync(sp, "utf-8");
-          await pgliteInstance.exec(isTestMode ? serialDefaults(ddl) : ddl);
-          break;
-        } catch (e: any) {
-          // Ignore table already exists or minor DDL warnings
-        }
-      }
-    }
-
-    const migrationsDir = join(process.cwd(), "migrations");
-    if (existsSync(migrationsDir)) {
-      try {
-        const { readdirSync } = require("fs");
-        const files = readdirSync(migrationsDir).filter((f: string) => f.endsWith(".sql") && f !== "00_base_schema.sql").sort();
-        for (const file of files) {
-          try {
-            const ddl = readFileSync(join(migrationsDir, file), "utf-8");
-            await pgliteInstance.exec(isTestMode ? serialDefaults(ddl) : ddl);
-          } catch (_) {}
-        }
-      } catch (_) {}
-    }
+    await loadSchemaFiles({
+      exec: (ddl) => pgliteInstance.exec(isTestMode ? serialDefaults(ddl) : ddl),
+      schemaFiles: candidatePaths,
+      migrationsDir: join(process.cwd(), "migrations"),
+      fs: require("fs"),
+      path: require("path"),
+      onError: (file, e) => {
+        console.error(\`\\n[com] Could not load \${file}: \${e?.code ? e.code + " " : ""}\${e?.message ?? e}\`);
+        if (!isTestMode) return;
+        // Stop the run: with tables missing, a test that expects a query to be rejected would pass. bun test
+        // ignores process.exitCode, and a rejected query can be caught by the test itself.
+        console.error("[com test] Stopped: the test database is incomplete. If schema.sql is out of date, run com db pull (COM Studio: Update context).\\n");
+        process.exit(1);
+      },
+      onWarning: (file, e) => console.warn(\`[com] Skipped the rest of \${file}, schema.sql seems to include it: \${e?.message ?? e}\`),
+    });
   }
 
   schemaInitPromise = initSchemaIfNeeded();

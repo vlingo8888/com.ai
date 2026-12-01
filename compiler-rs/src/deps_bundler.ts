@@ -216,7 +216,45 @@ function envConditions(nodeEnv: string): string[] {
   return [nodeEnv === "production" ? "production" : "development"];
 }
 
-export function packageEntries(spec: string, resolveDir: string, nodeEnv: string): Map<string, string> {
+/**
+ * `packageEntries` results shared by the bundles of one burst of requests; `null` outside a burst
+ * (nothing is cached). Every bundle of a package needs the same entries, and finding them reads the
+ * whole package (and, for wildcard exports, the project's sources): done again for each of the
+ * hundreds of modules of react-aria or date-fns, it took over 90% of the bundling time.
+ */
+let burstEntries: Map<string, Map<string, string>> | null = null;
+
+/** Starts (`true`) or ends (`false`) a burst: what it cached is dropped, since sources may change after it */
+export function shareEntries(on: boolean) {
+  burstEntries = on ? new Map() : null;
+}
+
+/**
+ * Files of the package of `spec` that are modules of their own in the browser, with their specifier.
+ * The result may be shared between bundles (see burstEntries): do not modify it.
+ */
+export function packageEntries(spec: string, resolveDir: string, nodeEnv: string): ReadonlyMap<string, string> {
+  if (!burstEntries) return findPackageEntries(spec, resolveDir, nodeEnv);
+  const name = spec.split("/").slice(0, spec.startsWith("@") ? 2 : 1).join("/");
+  const packagesDir = modulesDir(resolveDir);
+  // A package installed or upgraded during the burst changes one of these (`bun add` writes package.json)
+  const stamps = [join(packagesDir, name, "package.json"), packagesDir, join(projectOf(resolveDir), "package.json")].map((file) => {
+    try {
+      return statSync(file).mtimeMs;
+    } catch {
+      return 0;
+    }
+  });
+  const key = JSON.stringify([name, resolveDir, nodeEnv, ...stamps]);
+  let entries = burstEntries.get(key);
+  if (!entries) {
+    entries = findPackageEntries(spec, resolveDir, nodeEnv);
+    burstEntries.set(key, entries);
+  }
+  return entries;
+}
+
+function findPackageEntries(spec: string, resolveDir: string, nodeEnv: string): Map<string, string> {
   const entries = new Map<string, string>();
   const parts = spec.split("/");
   const name = parts.slice(0, spec.startsWith("@") ? 2 : 1).join("/");
@@ -581,7 +619,7 @@ export async function bundleDependency(input: {
  * (siblings) depends on the project when those come from wildcard exports (konva's `./lib/*` is shared
  * only where react-konva is installed), so the sibling set is part of its name
  */
-export function sharedBundleFile(sharedFile: string, siblings: Map<string, string>): string {
+export function sharedBundleFile(sharedFile: string, siblings: ReadonlyMap<string, string>): string {
   if (siblings.size === 0) return sharedFile;
   const specs = [...siblings.values()].sort().join("\n");
   const fingerprint = new Bun.CryptoHasher("sha256").update(specs).digest("hex").slice(0, 12);
@@ -606,7 +644,7 @@ interface BuildInput {
   wrapper: string;
   nodeEnv: string;
   /** Files of the package exposed as other specifiers (see packageEntries) */
-  siblings: Map<string, string>;
+  siblings: ReadonlyMap<string, string>;
   entryFile: string;
   /** Every file of this package is its own module (see perFilePackage) */
   perFile?: { name: string; dir: string } | null;
@@ -867,13 +905,13 @@ export async function serveBundler(options: { idleMs?: number; concurrency?: num
       } catch {
         continue;
       }
-      running++;
+      if (running++ === 0) shareEntries(true);
       clearTimeout(idleTimer);
       bundleOnce(request.input)
         .then((result) => write(JSON.stringify({ id: request.id, ok: true, result })))
         .catch((error) => write(JSON.stringify({ id: request.id, ok: false, error: describeError(error) })))
         .finally(() => {
-          running--;
+          if (--running === 0) shareEntries(false);
           armIdle();
         });
     }

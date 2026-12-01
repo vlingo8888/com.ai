@@ -21,10 +21,29 @@ export interface TableMeta {
   name: string;
   comment: string | null;
   columns: ColumnMeta[];
+  /** Constraints as PostgreSQL prints them (pg_get_constraintdef); missing when the catalog could not be read */
+  constraints?: ConstraintMeta[];
+  /** CREATE UNIQUE INDEX statements that do not belong to a constraint */
+  uniqueIndexes?: string[];
+}
+
+export interface ConstraintMeta {
+  name: string;
+  /** p = primary key, u = unique, c = check, f = foreign key */
+  type: "p" | "u" | "c" | "f";
+  definition: string;
+  /** Table a foreign key points at */
+  foreignTable?: string;
+}
+
+export interface EnumMeta {
+  name: string;
+  labels: string[];
 }
 
 export interface DatabaseSchema {
   tables: TableMeta[];
+  enums?: EnumMeta[];
   introspectedAt: string;
 }
 
@@ -369,6 +388,58 @@ export function formatSqlType(dataType: string, udtName: string): string {
 }
 
 /**
+ * Adds what information_schema does not tell in full: constraints (composite keys, UNIQUE, CHECK, ON DELETE…),
+ * unique indexes and enum types. Without them schema.sql accepts data that the real database rejects.
+ */
+async function addConstraints(schema: DatabaseSchema, query: (text: string) => Promise<any[]>): Promise<void> {
+  try {
+    const constraints = await query(`
+      SELECT con.conname, con.contype, rel.relname AS table_name, ref.relname AS ref_table,
+        pg_get_constraintdef(con.oid) AS definition
+      FROM pg_constraint con
+      JOIN pg_class rel ON rel.oid = con.conrelid
+      JOIN pg_namespace n ON n.oid = rel.relnamespace
+      LEFT JOIN pg_class ref ON ref.oid = con.confrelid
+      WHERE n.nspname = 'public' AND con.contype IN ('p', 'u', 'c', 'f')
+      ORDER BY rel.relname, con.conname
+    `);
+    const indexes = await query(`
+      SELECT tablename, indexname, indexdef FROM pg_indexes
+      WHERE schemaname = 'public' AND indexdef LIKE 'CREATE UNIQUE INDEX%'
+      ORDER BY tablename, indexname
+    `);
+    const enumRows = await query(`
+      SELECT t.typname, e.enumlabel FROM pg_type t
+      JOIN pg_enum e ON e.enumtypid = t.oid
+      JOIN pg_namespace n ON n.oid = t.typnamespace
+      WHERE n.nspname = 'public'
+      ORDER BY t.typname, e.enumsortorder
+    `);
+
+    const enums = new Map<string, string[]>();
+    for (const row of enumRows) enums.set(row.typname, [...(enums.get(row.typname) ?? []), String(row.enumlabel)]);
+    const owned = new Set(constraints.map((c) => `${c.table_name}.${c.conname}`));
+    for (const table of schema.tables) {
+      const own = constraints.filter((c) => c.table_name === table.name && c.definition);
+      // A catalog without the primary key information_schema reports cannot be trusted: keep the column flags
+      if (table.columns.some((c) => c.isPrimaryKey) && !own.some((c) => String(c.contype) === "p")) continue;
+      table.constraints = own.map((c) => ({
+        name: c.conname,
+        type: String(c.contype) as ConstraintMeta["type"],
+        definition: String(c.definition).replace(/\s+NOT VALID$/i, ""),
+        ...(c.ref_table ? { foreignTable: c.ref_table } : {}),
+      }));
+      table.uniqueIndexes = indexes
+        .filter((i) => i.tablename === table.name && !owned.has(`${table.name}.${i.indexname}`))
+        .map((i) => String(i.indexdef).replace(/^CREATE UNIQUE INDEX (?!IF NOT EXISTS)/, "CREATE UNIQUE INDEX IF NOT EXISTS "));
+    }
+    schema.enums = [...enums].map(([name, labels]) => ({ name, labels }));
+  } catch (err: any) {
+    logger.warn(`Could not read every constraint, schema.sql will miss UNIQUE and CHECK: ${err?.message ?? err}`);
+  }
+}
+
+/**
  * Connects to PostgreSQL and extracts schema metadata including table/column comments using native Bun.SQL
  */
 export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema> {
@@ -576,10 +647,9 @@ export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema>
       tables.push({ name, comment: tableComment, columns });
     }
 
-    return {
-      tables,
-      introspectedAt: new Date().toISOString(),
-    };
+    const schema: DatabaseSchema = { tables, introspectedAt: new Date().toISOString() };
+    await addConstraints(schema, async (text) => [...(await sql.unsafe(text))]);
+    return schema;
   } finally {
     try {
       await sql.close();
@@ -742,10 +812,12 @@ export async function introspectPGLite(
       });
     }
 
-    return {
-      tables,
-      introspectedAt: new Date().toISOString(),
-    };
+    const schema: DatabaseSchema = { tables, introspectedAt: new Date().toISOString() };
+    await addConstraints(schema, async (text) => {
+      const res = await pglite.query(text);
+      return Array.isArray(res?.rows) ? res.rows : Array.isArray(res) ? res : [];
+    });
+    return schema;
   } finally {
     try {
       await pglite.close();
@@ -841,8 +913,61 @@ export function generateTypeScriptTypes(schema: DatabaseSchema): string {
   return lines.join("\n");
 }
 
+const quoteIdent = (name: string) => `"${name.replace(/"/g, '""')}"`;
+const quoteLiteral = (text: string) => `'${text.replace(/'/g, "''")}'`;
+
+/** For statements without IF NOT EXISTS: schema.sql is loaded on every start. (pglite-rs reports an existing constraint as duplicate_table) */
+const ifMissing = (statement: string) =>
+  `DO $$ BEGIN ${statement} EXCEPTION WHEN duplicate_object OR duplicate_table THEN NULL; END $$;`;
+
+/** Constraints of a table: from the catalog, or rebuilt from the columns when it could not be read */
+function tableConstraints(table: TableMeta): ConstraintMeta[] {
+  if (table.constraints) return table.constraints;
+  const keys = table.columns.filter((c) => c.isPrimaryKey);
+  const out: ConstraintMeta[] = [];
+  if (keys.length) out.push({ name: "", type: "p", definition: `PRIMARY KEY (${keys.map((c) => quoteIdent(c.name)).join(", ")})` });
+  for (const col of table.columns) {
+    if (!col.foreignKey) continue;
+    const { foreignTable, foreignColumn } = col.foreignKey;
+    out.push({
+      name: "",
+      type: "f",
+      foreignTable,
+      definition: `FOREIGN KEY (${quoteIdent(col.name)}) REFERENCES ${quoteIdent(foreignTable)}(${quoteIdent(foreignColumn)})`,
+    });
+  }
+  return out;
+}
+
+/** Tables with the ones they reference first, and the foreign keys that close a loop (added after every table) */
+function orderTables(tables: TableMeta[]): { ordered: TableMeta[]; late: Map<string, Set<ConstraintMeta>>; constraints: Map<string, ConstraintMeta[]> } {
+  const byName = new Map(tables.map((t) => [t.name, t]));
+  const constraints = new Map(tables.map((t) => [t.name, tableConstraints(t)]));
+  const late = new Map<string, Set<ConstraintMeta>>();
+  const ordered: TableMeta[] = [];
+  const done = new Set<string>();
+  const visiting = new Set<string>();
+  const visit = (table: TableMeta) => {
+    if (done.has(table.name) || visiting.has(table.name)) return;
+    visiting.add(table.name);
+    for (const fk of constraints.get(table.name)!) {
+      if (fk.type !== "f" || !fk.foreignTable || fk.foreignTable === table.name) continue;
+      const target = byName.get(fk.foreignTable);
+      if (!target) continue;
+      visit(target);
+      if (!done.has(target.name)) late.set(table.name, (late.get(table.name) ?? new Set()).add(fk));
+    }
+    visiting.delete(table.name);
+    done.add(table.name);
+    ordered.push(table);
+  };
+  tables.forEach(visit);
+  return { ordered, late, constraints };
+}
+
 /**
- * Generates SQL DDL schema file (schema.sql) with table & column comments
+ * Generates SQL DDL schema file (schema.sql) with constraints and table & column comments.
+ * Every statement can run again on a database that already has the objects.
  */
 export function generateSqlDdl(schema: DatabaseSchema): string {
   const lines: string[] = [];
@@ -851,10 +976,18 @@ export function generateSqlDdl(schema: DatabaseSchema): string {
   lines.push("-- Auto-generated Database Schema for Com.AI.VN Project");
   lines.push(`-- Last synchronized: ${schema.introspectedAt}`);
   lines.push(`-- Total Tables: ${schema.tables.length}`);
+  // Tells the loader (src/core/schema-sql.ts) that this file needs no repair
+  lines.push("-- Schema format: 2");
   lines.push("-- ============================================================================");
   lines.push("");
 
-  for (const table of schema.tables) {
+  for (const type of schema.enums ?? []) {
+    lines.push(ifMissing(`CREATE TYPE ${quoteIdent(type.name)} AS ENUM (${type.labels.map(quoteLiteral).join(", ")});`));
+    lines.push("");
+  }
+
+  const { ordered, late, constraints } = orderTables(schema.tables);
+  for (const table of ordered) {
     lines.push("-- ----------------------------------------------------------------------------");
     lines.push(`-- Table: ${table.name}`);
     if (table.comment) {
@@ -865,6 +998,10 @@ export function generateSqlDdl(schema: DatabaseSchema): string {
 
     const colDefs: string[] = [];
     const totalCols = table.columns.length;
+    const own = constraints.get(table.name)!;
+    // A key on one column stays on its line; the rest goes after the columns
+    const inlineKey = table.columns.filter((c) => c.isPrimaryKey).length === 1;
+    const tableLevel = own.filter((c) => !(c.type === "p" && inlineKey) && !late.get(table.name)?.has(c));
 
     for (let i = 0; i < totalCols; i++) {
       const col = table.columns[i];
@@ -876,14 +1013,11 @@ export function generateSqlDdl(schema: DatabaseSchema): string {
       if (!col.isNullable && !col.isPrimaryKey) {
         def += " NOT NULL";
       }
-      if (col.isPrimaryKey) {
+      if (col.isPrimaryKey && inlineKey) {
         def += " PRIMARY KEY";
       }
-      if (col.foreignKey) {
-        def += ` REFERENCES "${col.foreignKey.foreignTable}"("${col.foreignKey.foreignColumn}")`;
-      }
 
-      const isLast = i === totalCols - 1;
+      const isLast = i === totalCols - 1 && tableLevel.length === 0;
       const comma = isLast ? "" : ",";
 
       // Inline comment
@@ -895,6 +1029,10 @@ export function generateSqlDdl(schema: DatabaseSchema): string {
       const inlineComment = commentBadges.length > 0 ? ` -- ${commentBadges.join(" | ")}` : "";
       colDefs.push(`${def}${comma}${inlineComment}`);
     }
+    tableLevel.forEach((c, i) => {
+      const name = c.name ? `CONSTRAINT ${quoteIdent(c.name)} ` : "";
+      colDefs.push(`  ${name}${c.definition}${i === tableLevel.length - 1 ? "" : ","}`);
+    });
 
     lines.push(colDefs.join("\n"));
     lines.push(");");
@@ -918,6 +1056,23 @@ export function generateSqlDdl(schema: DatabaseSchema): string {
 
     lines.push("");
   }
+
+  // The loader (src/core/schema-sql.ts) runs each line below on its own: rows of an existing database may break
+  // one of them, and that must not undo the tables above
+  const rules: string[] = [];
+  for (const [table, keys] of late) {
+    for (const fk of keys) {
+      // Without a name from the catalog: the one PostgreSQL gives an inline REFERENCES, to never add a second key
+      const name = fk.name || `${table}_${/^FOREIGN KEY \("(.+?)"\)/.exec(fk.definition)?.[1] ?? fk.foreignTable}_fkey`;
+      rules.push(ifMissing(`ALTER TABLE ${quoteIdent(table)} ADD CONSTRAINT ${quoteIdent(name)} ${fk.definition};`));
+    }
+  }
+
+  for (const table of ordered) {
+    // One line each, also when an expression spans several
+    for (const index of table.uniqueIndexes ?? []) rules.push(`${index.replace(/\s*\n\s*/g, " ")};`);
+  }
+  if (rules.length) lines.push("-- Rules checked against existing rows, one per line", ...rules, "");
 
   return lines.join("\n");
 }

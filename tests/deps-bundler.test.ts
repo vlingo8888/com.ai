@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { bundleDependency, isEsmModule, packageFile, rewriteBareImports } from "../compiler-rs/src/deps_bundler";
+import { bundleDependency, isEsmModule, packageEntries, packageFile, rewriteBareImports, shareEntries } from "../compiler-rs/src/deps_bundler";
 
 describe("deps bundler: rewriteBareImports", () => {
   it("rewrites single-line, minified and side-effect imports", () => {
@@ -85,6 +85,45 @@ describe("deps bundler: packageFile", () => {
     expect(packageFile("@scope/pkg", dir)).toBeNull();
     expect(packageFile("next-intl/dist/missing", dir)).toBeNull();
     expect(packageFile("next-intl/../../etc/passwd", dir)).toBeNull();
+  });
+});
+
+describe("deps bundler: packageEntries in a burst", () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "deps-burst-")));
+  afterAll(() => {
+    shareEntries(false);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const pkg = join(dir, "node_modules/wc");
+  mkdirSync(join(pkg, "lib"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), "{}");
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "wc", type: "module", exports: { ".": "./index.js", "./lib/*": "./lib/*.js" } }));
+  writeFileSync(join(pkg, "index.js"), 'export * from "./lib/a.js";\n');
+  writeFileSync(join(pkg, "lib/a.js"), "export const a = 1;\n");
+  const specs = (spec = "wc") => [...packageEntries(spec, dir, "development").values()].sort();
+
+  it("finds the entries once for all the modules of a package, and again after the burst", () => {
+    shareEntries(true);
+    const first = packageEntries("wc", dir, "development");
+    expect(packageEntries("wc/lib/a", dir, "development")).toBe(first);
+    expect(packageEntries("wc", dir, "production")).not.toBe(first);
+
+    writeFileSync(join(dir, "app.js"), 'import "wc/lib/a";\n');
+    shareEntries(false);
+    expect(specs()).toEqual(["wc", "wc/lib/a"]);
+    rmSync(join(dir, "app.js"));
+    expect(specs()).toEqual(["wc"]);
+  });
+
+  it("finds them again when a package is installed during the burst", () => {
+    shareEntries(true);
+    expect(specs()).toEqual(["wc"]);
+    mkdirSync(join(dir, "node_modules/react-wc"));
+    writeFileSync(join(dir, "node_modules/react-wc/package.json"), JSON.stringify({ name: "react-wc", dependencies: { wc: "*" } }));
+    writeFileSync(join(dir, "node_modules/react-wc/index.js"), 'import "wc/lib/a";\n');
+    const later = new Date(Date.now() + 5_000);
+    utimesSync(join(dir, "package.json"), later, later);
+    expect(specs()).toEqual(["wc", "wc/lib/a"]);
   });
 });
 

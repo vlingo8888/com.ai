@@ -1,3 +1,4 @@
+pub mod action_access;
 pub mod barrel;
 pub mod cjs;
 pub mod engine;

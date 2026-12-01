@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// Answer to a call that is not a Server Action (HTTP 404)
+pub const RPC_NOT_FOUND: &str = "Server Action not found";
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct RpcPayload {
     pub module: String,
@@ -235,6 +238,122 @@ class LoggingDriver implements Driver {
 
 let dbInstance: Kysely<any> | null = null;
 
+// <schema-sql>
+/** schema.sql is loaded again on every start and already contains older migrations: "it exists" is expected */
+function schemaAlreadyThere(e: any): boolean {
+  return ["42P07", "42701", "42710", "42P06", "42723"].includes(String(e?.code)) || /already exists/i.test(String(e?.message ?? e));
+}
+
+/** A migration that renames or drops something fails like this when schema.sql already has its result */
+function schemaAlreadyGone(e: any): boolean {
+  return ["42703", "42P01", "42704"].includes(String(e?.code)) || /does not exist/i.test(String(e?.message ?? e));
+}
+
+/**
+ * schema.sql files pulled by com 1.0.3 and older put PRIMARY KEY on every column of a composite key and
+ * list tables by name, so a foreign key can point at a table created later. Both are errors in PostgreSQL
+ * and would leave the database without tables. Files from newer versions are returned as they are.
+ */
+function repairSchemaSql(ddl: string): string {
+  if (!ddl.includes("-- Auto-generated Database Schema for Com.AI.VN Project") || ddl.includes("-- Schema format: 2")) return ddl;
+  const tables = new Map<string, { lines: string[]; deps: string[] }>();
+  const rest = ddl.replace(/^CREATE TABLE IF NOT EXISTS "([^"\n]+)" \(\n([\s\S]*?)\n\);$/gm, (_m: string, name: string, body: string) => {
+    tables.set(name, { lines: body.split("\n"), deps: [] });
+    return "";
+  });
+  // "  col def, -- comment" -> [definition, comment]
+  const split = (line: string): [string, string] => {
+    const at = line.indexOf(" -- ");
+    return at < 0 ? [line, ""] : [line.slice(0, at), line.slice(at)];
+  };
+  const pk = / PRIMARY KEY(?=( REFERENCES "[^"]+"\("[^"]+"\))?,?$)/;
+  const fk = / REFERENCES "([^"]+)"\("([^"]+)"\)(?=,?$)/;
+  for (const table of tables.values()) {
+    const keys = table.lines.filter((l) => pk.test(split(l)[0]));
+    if (keys.length > 1) {
+      const names = keys.map((l) => (/^\s*("[^"]+")/.exec(l) as RegExpExecArray)[1]);
+      table.lines = table.lines.map((l) => split(l)[0].replace(pk, "") + split(l)[1]);
+      table.lines.unshift("  PRIMARY KEY (" + names.join(", ") + "),");
+    }
+    for (const line of table.lines) {
+      const ref = fk.exec(split(line)[0]);
+      if (ref) table.deps.push(ref[1]);
+    }
+  }
+  const done = new Set<string>();
+  const visiting = new Set<string>();
+  const out: string[] = [];
+  const later: string[] = [];
+  const create = (name: string) => {
+    const table = tables.get(name);
+    if (!table || done.has(name) || visiting.has(name)) return;
+    visiting.add(name);
+    for (const dep of table.deps) create(dep);
+    // A table still being visited closes a loop: add that foreign key once every table exists
+    const lines = table.lines.map((line) => {
+      const [def, comment] = split(line);
+      const ref = fk.exec(def);
+      if (!ref || ref[1] === name || done.has(ref[1]) || !tables.has(ref[1])) return line;
+      const column = (/^\s*("[^"]+")/.exec(def) as RegExpExecArray)[1];
+      // Runs on every start of com dev. The name is the one PostgreSQL gives an inline REFERENCES, so a database
+      // that already has this key keeps just one
+      later.push(
+        'DO $$ BEGIN ALTER TABLE "' + name + '" ADD CONSTRAINT "' + name + "_" + column.slice(1, -1) + '_fkey" FOREIGN KEY (' + column +
+        ') REFERENCES "' + ref[1] + '"("' + ref[2] + '"); EXCEPTION WHEN duplicate_object OR duplicate_table THEN NULL; END $$;',
+      );
+      return def.replace(fk, "") + comment;
+    });
+    out.push('CREATE TABLE IF NOT EXISTS "' + name + '" (\n' + lines.join("\n") + "\n);");
+    visiting.delete(name);
+    done.add(name);
+  };
+  for (const name of tables.keys()) create(name);
+  return out.join("\n\n") + "\n" + rest + "\n-- Rules checked against existing rows, one per line\n" + later.join("\n");
+}
+
+/**
+ * Loads the first schema file found, then the migrations in order. Whatever is not "already applied" goes
+ * to onError (it may throw to stop). Returns after the last file.
+ */
+async function loadSchemaFiles(o: {
+  exec: (sql: string) => Promise<any>;
+  schemaFiles: string[];
+  migrationsDir: string;
+  fs: any;
+  path: any;
+  onError: (file: string, e: any) => void;
+  onWarning: (file: string, e: any) => void;
+}): Promise<void> {
+  const schema = o.schemaFiles.find((f) => o.fs.existsSync(f));
+  if (schema) {
+    // The engine undoes a whole text when one statement fails. Rules that rows of an existing database may
+    // break come after the marker, one per line, and run on their own: the tables are kept either way.
+    const [tables, rules = ""] = repairSchemaSql(o.fs.readFileSync(schema, "utf-8")).split("\n-- Rules checked against existing rows, one per line\n");
+    for (const text of [tables, ...rules.split("\n").filter((line: string) => line.trim())]) {
+      try {
+        await o.exec(text);
+      } catch (e: any) {
+        if (!schemaAlreadyThere(e)) o.onError(schema, e);
+      }
+    }
+  }
+  if (!o.fs.existsSync(o.migrationsDir)) return;
+  const files = o.fs.readdirSync(o.migrationsDir).filter((f: string) => f.endsWith(".sql") && f !== "00_base_schema.sql").sort();
+  // A pulled schema.sql is newer than the migrations it includes
+  const pulled = !!schema && o.path.basename(schema) !== "00_base_schema.sql";
+  for (const name of files) {
+    const file = o.path.join(o.migrationsDir, name);
+    try {
+      await o.exec(o.fs.readFileSync(file, "utf-8"));
+    } catch (e: any) {
+      if (schemaAlreadyThere(e)) continue;
+      if (pulled && schemaAlreadyGone(e)) o.onWarning(file, e);
+      else o.onError(file, e);
+    }
+  }
+}
+// </schema-sql>
+
 function createDbInstance(): Kysely<any> {
   const dbUrl = process.env.DATABASE_URL || process.env.POSTGRES_URL;
   // Why DATABASE_URL was not used, for the warning when everything else fails too
@@ -306,31 +425,15 @@ function createDbInstance(): Kysely<any> {
         path.join(process.cwd(), "core", "database", "00_base_schema.sql"),
       ].filter(Boolean);
 
-      for (const sp of candidatePaths) {
-        if (fs.existsSync(sp)) {
-          try {
-            const ddl = fs.readFileSync(sp, "utf-8");
-            await pgliteInstance.exec(ddl);
-            break;
-          } catch (e: any) {
-            // Ignore table already exists or minor DDL warnings
-          }
-        }
-      }
-
-      // Also auto-run any additional migration files in migrations/*.sql
-      const migrationsDir = path.join(process.cwd(), "migrations");
-      if (fs.existsSync(migrationsDir)) {
-        try {
-          const files = fs.readdirSync(migrationsDir).filter((f: string) => f.endsWith(".sql") && f !== "00_base_schema.sql").sort();
-          for (const file of files) {
-            try {
-              const ddl = fs.readFileSync(path.join(migrationsDir, file), "utf-8");
-              await pgliteInstance.exec(ddl);
-            } catch (_) {}
-          }
-        } catch (_) {}
-      }
+      await loadSchemaFiles({
+        exec: (ddl) => pgliteInstance.exec(ddl),
+        schemaFiles: candidatePaths as string[],
+        migrationsDir: path.join(process.cwd(), "migrations"),
+        fs,
+        path,
+        onError: (file, e) => console.error(`[com dev] Could not load ${file}: ${e?.code ? e.code + " " : ""}${e?.message ?? e}`),
+        onWarning: (file, e) => console.warn(`[com dev] Skipped the rest of ${file}, schema.sql seems to include it: ${e?.message ?? e}`),
+      });
     }
     class PGLiteConnection implements DatabaseConnection {
       async executeQuery<R>(compiledQuery: CompiledQuery): Promise<KyselyQueryResult<R>> {
@@ -808,17 +911,26 @@ export default {
 
         let ts_path = match Self::resolve_module_path(root, &payload.module) {
             Ok(p) => p,
+            Err(e) if crate::mode::is_production() => {
+                crate::term::warn(&e);
+                return Err(RPC_NOT_FOUND.to_string());
+            }
             Err(e) => return Err(e),
         };
 
         let args_json = payload.args.unwrap_or(serde_json::json!([]));
         let action = payload.action.unwrap_or_else(|| "default".to_string());
+        // Before anything is loaded: importing a module already runs its code
+        let Some(target) = crate::swc_compiler::action_access::find_action(root, &ts_path, &action) else {
+            return Err(Self::refused(root, &ts_path, &payload.module, &action));
+        };
         let clean = payload.module.trim_start_matches("./").trim_start_matches("@/").trim_start_matches("~/").trim_start_matches('/');
 
         let input = serde_json::json!({
             "tsPath": clean_path(&ts_path),
             "moduleSpecifier": crate::module_graph::server_module_specifier(root, &clean_path(&ts_path)),
             "action": action,
+            "defaultMethod": target == crate::swc_compiler::action_access::ActionTarget::DefaultMethod,
             "args": args_json,
             "cookiesStr": payload.cookies.unwrap_or_default(),
             "clean": clean,
@@ -933,6 +1045,19 @@ setTimeout(() => process.exit(code), 10);
         );
 
         Ok(RpcExecutionOutput { data, set_cookies, queries })
+    }
+
+    /// The error for a call that is not a Server Action. Production answers the same whether the module
+    /// exists or not; in development it says how to fix the code.
+    fn refused(root: &Path, file: &Path, module: &str, action: &str) -> String {
+        crate::term::warn(&format!("Refused RPC call: \"{action}\" of \"{module}\" is not a Server Action"));
+        if crate::mode::is_production() || !crate::swc_compiler::action_access::is_project_module(root, file) {
+            return RPC_NOT_FOUND.to_string();
+        }
+        let rel = file.strip_prefix(root).unwrap_or(file).to_string_lossy().replace('\\', "/");
+        format!(
+            "\"{action}\" of {rel} is not a Server Action. Only functions from files that start with \"use server\" can be called from the browser: add it at the top of the file that declares this function (and check the user's permissions there), or call it from a Server Action."
+        )
     }
 
     /// Dispatches a Server Action / Backend Module execution request using Bun runtime (data only)

@@ -13,6 +13,8 @@ export interface RpcInput {
   /** `rsc:` specifier when the engine serves server modules (edits apply without a restart) */
   moduleSpecifier?: string | null;
   action: string;
+  /** `action` is a method of the default export (an object of a `"use server"` module), not an export */
+  defaultMethod?: boolean;
   args: unknown;
   cookiesStr: string;
   /** Module path as written by the caller, used in error messages, e.g. `modules/items` */
@@ -85,13 +87,20 @@ async function invoke(input: RpcInput): Promise<unknown> {
   const args = Array.isArray(rawArgs) ? rawArgs : rawArgs !== null && rawArgs !== undefined ? [rawArgs] : [];
   const actionName = input.action;
 
-  let target = actionName === "default" ? mod.default || mod : mod[actionName];
-  if (!target && mod.default && typeof mod.default === "object" && mod.default[actionName]) {
-    target = mod.default[actionName];
+  // The engine only lets Server Actions through (action_access.rs). Take exactly the one it checked: no
+  // falling back to another export, no inherited members (`constructor`), no plain values.
+  let target: any;
+  let self: any;
+  if (input.defaultMethod) {
+    const api = mod.default;
+    if (api && typeof api === "object" && !(actionName in Object.prototype) && typeof api[actionName] === "function") {
+      target = api[actionName];
+      self = api;
+    }
+  } else if (Object.prototype.hasOwnProperty.call(mod, actionName)) {
+    target = mod[actionName];
   }
-  if (!target && typeof mod === "function") target = mod;
-  if (!target && typeof mod.default === "function") target = mod.default;
-  if (!target) {
+  if (typeof target !== "function" && typeof target?.execute !== "function") {
     throw new Error("Action '" + actionName + "' not found in module '" + input.clean + "'");
   }
 
@@ -100,12 +109,10 @@ async function invoke(input: RpcInput): Promise<unknown> {
     if (target.prototype && target.prototype.constructor === target && typeof target.prototype.execute === "function") {
       res = await new target().execute(...args);
     } else {
-      res = await target(...args);
+      res = await target.apply(self, args);
     }
-  } else if (target && typeof target.execute === "function") {
-    res = await target.execute(...args);
   } else {
-    res = target;
+    res = await target.execute(...args);
   }
 
   // Unwrap Response instances (e.g. from core.json() or new Response())

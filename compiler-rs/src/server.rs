@@ -590,11 +590,8 @@ async fn rpc_handler(
             }
 
             // The failure itself was already printed by the RPC log block (`dev_log::render_rpc`)
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": err })),
-            )
-                .into_response()
+            let status = if err == crate::rpc::RPC_NOT_FOUND { StatusCode::NOT_FOUND } else { StatusCode::INTERNAL_SERVER_ERROR };
+            (status, Json(serde_json::json!({ "error": err }))).into_response()
         }
     }
 }
