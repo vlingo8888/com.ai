@@ -59,6 +59,44 @@ export interface SaveViewResponse {
   realtime?: "reset" | "unavailable" | "disabled";
 }
 
+/** One file of a commit: content addressed by sha256 (see api-rs commits_api.rs). */
+export interface CommitFile {
+  path: string;
+  hash: string;
+  size: number;
+  /** Hash of the compiled ES5 copy, when there is one */
+  es5?: string;
+}
+
+export interface CommitInfo {
+  /** null: the view was never saved as commits (its code is still the old single JSON) */
+  id: string | null;
+  view_id: number;
+  parent?: string | null;
+  author?: string | null;
+  message?: string;
+  created_at?: string;
+  files: CommitFile[];
+  /** Only on `head`: the view's `updated_at` */
+  updated_at?: string;
+}
+
+export interface CreateCommitOptions {
+  baseCommit?: string;
+  /** For projects cloned before commits existed (no `baseCommit`) */
+  baseUpdatedAt?: string;
+  message?: string;
+  force?: boolean;
+}
+
+export interface CreateCommitResponse {
+  commit: string | null;
+  parent?: string | null;
+  message?: string;
+  updated_at?: string;
+  unchanged?: boolean;
+}
+
 /** The view changed on the server since `baseUpdatedAt`. */
 export class SaveConflictError extends Error {
   constructor(public readonly updatedAt?: string) {
@@ -94,6 +132,88 @@ export class NataApiClient {
       headers["x-base-key"] = this.token;
     }
     return headers;
+  }
+
+  private authHeaders(): Record<string, string> {
+    return this.token ? { Authorization: `Bearer ${this.token}`, "x-base-key": this.token } : {};
+  }
+
+  private async failure(res: Response, what: string): Promise<Error> {
+    return new Error(`${what} (${res.status}): ${(await res.text().catch(() => "")).slice(0, 500)}`);
+  }
+
+  /**
+   * The view's current commit. `null` when this server has no commit API yet (older api-rs):
+   * the caller falls back to raw_files.
+   */
+  async getHeadCommit(viewId: number | string): Promise<CommitInfo | null> {
+    const res = await fetch(`${this.apiUrl}/api/views/${viewId}/commits/head`, { headers: this.getHeaders() });
+    if (res.status === 404 || res.status === 405) {
+      const text = await res.text().catch(() => "");
+      // 404 of the view itself (the route exists) is a real error
+      if (/view not found/i.test(text)) throw new Error(`View #${viewId} not found`);
+      return null;
+    }
+    if (!res.ok) throw await this.failure(res, "Failed to read the view's current version");
+    return (await res.json()) as CommitInfo;
+  }
+
+  /** Raw bytes of one file (or ES5 copy) of a commit */
+  async getCommitBlob(viewId: number | string, commitId: string, hash: string): Promise<Uint8Array> {
+    const res = await fetch(`${this.apiUrl}/api/views/${viewId}/commits/${commitId}/blobs/${hash}`, { headers: this.authHeaders() });
+    if (!res.ok) throw await this.failure(res, `Failed to download a file (${hash.slice(0, 8)})`);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async listCommits(viewId: number | string): Promise<{ head: string | null; commits: Array<Omit<CommitInfo, "files"> & { files_count: number; size: number }> }> {
+    const res = await fetch(`${this.apiUrl}/api/views/${viewId}/commits`, { headers: this.getHeaders() });
+    if (!res.ok) throw await this.failure(res, "Failed to list versions");
+    return await res.json();
+  }
+
+  /** Hashes the server does not have yet; `null` when the server has no commit API */
+  async prepareCommit(viewId: number | string, files: CommitFile[]): Promise<string[] | null> {
+    const res = await fetch(`${this.apiUrl}/api/views/${viewId}/commits/prepare`, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ files }),
+      signal: AbortSignal.timeout(saveTimeoutMs()),
+    });
+    if (res.status === 404 || res.status === 405) return null;
+    if (!res.ok) throw await this.failure(res, "The cloud refused the files");
+    return ((await res.json()).missing ?? []) as string[];
+  }
+
+  async putBlob(viewId: number | string, hash: string, data: Uint8Array): Promise<void> {
+    const res = await fetch(`${this.apiUrl}/api/views/${viewId}/blobs/${hash}`, {
+      method: "PUT",
+      headers: { ...this.authHeaders(), "Content-Type": "application/octet-stream" },
+      body: new Blob([data as BlobPart]),
+      signal: AbortSignal.timeout(saveTimeoutMs()),
+    });
+    if (!res.ok) throw await this.failure(res, `Failed to upload a file (${hash.slice(0, 8)})`);
+  }
+
+  /** Saves `files` as the view's new version. 409 → SaveConflictError */
+  async createCommit(viewId: number | string, files: CommitFile[], options: CreateCommitOptions = {}): Promise<CreateCommitResponse> {
+    const res = await fetch(`${this.apiUrl}/api/views/${viewId}/commits`, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify({
+        files,
+        base_commit: options.baseCommit,
+        base_updated_at: options.baseCommit ? undefined : options.baseUpdatedAt,
+        message: options.message ?? "",
+        force: options.force,
+      }),
+      signal: AbortSignal.timeout(saveTimeoutMs()),
+    });
+    if (res.status === 409) {
+      const body = await res.json().catch(() => ({}));
+      throw new SaveConflictError(body?.updated_at);
+    }
+    if (!res.ok) throw await this.failure(res, "Failed to save view to cloud");
+    return await res.json();
   }
 
   async getViewRawFiles(viewId: number | string): Promise<ViewRawFilesResponse> {

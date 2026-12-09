@@ -5,6 +5,7 @@ import { saveLocalViewConfig, LocalViewConfig } from "../core/config";
 import { setupProjectEnvironment } from "../package-manager";
 import { generateAgentsGuide, generateFlutterAgentsGuide, isFlutterProject, writeAgentsGuide } from "../templates/ai_guidelines";
 import { logger, colors } from "../core/logger";
+import { downloadCommit, writeFiles, type DownloadedFile } from "./commit-sync";
 
 export interface CloneOptions {
   dir?: string;
@@ -31,13 +32,27 @@ export async function cloneView(viewIdArg: string | number, options: CloneOption
   const spinner = logger.spinner(`Connecting and downloading source files for View #${viewId}...`);
   let rawData;
   let viewDetails;
+  // Newer cloud: the current version (commit) with every file, images included
+  let downloaded: DownloadedFile[] | null = null;
+  let headCommit: string | undefined;
 
   const fetchStart = Date.now();
   try {
     try {
       viewDetails = await client.getViewDetails(viewId);
     } catch {}
-    rawData = await client.getViewRawFiles(viewId);
+    const head = await client.getHeadCommit(viewId).catch(() => null);
+    if (head?.id) {
+      downloaded = await downloadCommit(client, viewId, head);
+      headCommit = head.id;
+      rawData = {
+        id: viewId,
+        updated_at: head.updated_at,
+        files: downloaded.filter((f) => f.text !== undefined).map((f) => ({ path: f.path, content: f.text! })),
+      };
+    } else {
+      rawData = await client.getViewRawFiles(viewId);
+    }
     spinner.stop(true, `Successfully fetched project metadata & source tree (${((Date.now() - fetchStart) / 1000).toFixed(2)}s)`);
   } catch (error: any) {
     spinner.stop(false, `Failed to load View #${viewId}`);
@@ -75,7 +90,16 @@ export async function cloneView(viewIdArg: string | number, options: CloneOption
   const fileConfigs: LocalViewConfig["files"] = [];
   let totalBytes = 0;
 
-  for (let i = 0; i < files.length; i++) {
+  if (downloaded) {
+    await writeFiles(targetDir, downloaded);
+    downloaded.forEach((f, i) => {
+      totalBytes += f.data.byteLength;
+      fileConfigs.push({ path: f.path, size: f.data.byteLength, checksum: f.hash });
+      logger.fileItem(f.path, f.data.byteLength, i === downloaded!.length - 1);
+    });
+  }
+
+  for (let i = 0; i < (downloaded ? 0 : files.length); i++) {
     const file = files[i];
     let cleanPath = (file.path || "index.tsx").replace(/^\.?\//, "");
     if (!cleanPath) cleanPath = "index.tsx";
@@ -122,6 +146,7 @@ export async function cloneView(viewIdArg: string | number, options: CloneOption
     dbCode: viewDetails?.db_code,
     clonedAt: new Date().toISOString(),
     remoteUpdatedAt: rawData.updated_at,
+    headCommit,
     files: fileConfigs,
   });
 
@@ -162,7 +187,7 @@ export async function cloneView(viewIdArg: string | number, options: CloneOption
   logger.card("PROJECT SUMMARY", [
     { label: "View Name", value: viewDetails?.name || `View #${viewId}`, color: colors.bold + colors.white },
     { label: "View ID", value: String(viewId), color: colors.sky },
-    { label: "Files Extracted", value: `${files.length} files (${(totalBytes / 1024).toFixed(1)} KB)` },
+    { label: "Files Extracted", value: `${fileConfigs.length} files (${(totalBytes / 1024).toFixed(1)} KB)` },
     { label: "Runtime Mode", value: options.install ? "Local node_modules" : "ESM Zero-Install (Instant)", color: colors.emerald },
     { label: "Database Schema", value: dbStatusLabel, color: colors.yellow },
     { label: "AI Guide", value: "AGENTS.md (Created)", color: colors.bold + colors.cyan },

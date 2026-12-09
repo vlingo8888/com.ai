@@ -4,6 +4,16 @@ import { NataApiClient, SaveConflictError } from "../core/api";
 import { getLocalViewConfig, saveLocalViewConfig, type LocalViewConfig } from "../core/config";
 import { logger, colors } from "../core/logger";
 import { compileAllEs5 } from "../core/es5";
+import { COMMIT_MAX_FILE_BYTES, pushAsCommit, scanForCommit } from "./commit-sync";
+import { studioEvent } from "../core/studio";
+
+const fileSize = (p: string) => {
+  try {
+    return statSync(p).size;
+  } catch {
+    return 0;
+  }
+};
 
 export interface SaveOptions {
   dir?: string;
@@ -17,7 +27,7 @@ export interface SaveOptions {
   codeOnly?: boolean;
 }
 
-const IGNORED_DIRS = new Set([
+export const IGNORED_DIRS = new Set([
   "node_modules",
   ".git",
   ".nata",
@@ -33,12 +43,12 @@ const IGNORED_DIRS = new Set([
   ".playwright-mcp", // browser snapshots/logs from the Playwright MCP
 ]);
 
-const IGNORED_FILES = new Set([
+export const IGNORED_FILES = new Set([
   ".DS_Store",
   "Thumbs.db",
 ]);
 
-const IGNORED_EXTENSIONS = new Set([
+export const IGNORED_EXTENSIONS = new Set([
   ".db",
   ".rwal",
   ".wal",
@@ -227,9 +237,24 @@ export async function saveCommand(options: SaveOptions = {}) {
 
   spinner.stop(true, `Packaged ${files.length} files (${(totalBytes / 1024).toFixed(1)} KB)`);
 
-  if (skipped.length > 0) {
-    logger.info(`${skipped.length} ${options.codeOnly ? "non-code/binary/large" : "binary/large"} file(s) not uploaded (any copy already on the server is kept unchanged):`);
-    for (const p of skipped) {
+  // Newer cloud: save as a version (commit), images and fonts included (see commit-sync.ts)
+  const head = client.hasToken && !options.dryRun ? await client.getHeadCommit(viewId).catch(() => null) : null;
+  const commitSkipped: string[] = [];
+  if (head) studioEvent({ type: "save-progress", stage: "scan", percent: 0 });
+  const local = head ? scanForCommit(targetDir, commitSkipped, options.codeOnly) : [];
+  if (head) {
+    // Tệp quá giới hạn một tệp: bỏ qua (bản trên cloud nếu có giữ nguyên), báo cho Studio
+    const large = commitSkipped
+      .map((p) => ({ path: p, size: fileSize(join(targetDir, p)) }))
+      .filter((f) => f.size > COMMIT_MAX_FILE_BYTES);
+    if (large.length > 0) studioEvent({ type: "save-skipped-large", files: large, limit: COMMIT_MAX_FILE_BYTES });
+  }
+  const shownSkipped = head ? commitSkipped : skipped;
+
+  if (shownSkipped.length > 0) {
+    const kind = head ? (options.codeOnly ? "non-code/large" : "large") : options.codeOnly ? "non-code/binary/large" : "binary/large";
+    logger.info(`${shownSkipped.length} ${kind} file(s) not uploaded (any copy already on the server is kept unchanged):`);
+    for (const p of shownSkipped) {
       console.log(`    ${colors.darkGray}○ ${p}${colors.reset}`);
     }
   }
@@ -258,6 +283,50 @@ export async function saveCommand(options: SaveOptions = {}) {
   const startTime = Date.now();
 
   try {
+    // Only files the cloud does not have yet are uploaded. Older cloud (no commit API): raw_files below.
+    const committed = head && (await pushAsCommit(client, viewId, local, deleted, {
+      head,
+      baseCommit: localConfig?.headCommit,
+      baseUpdatedAt: localConfig?.remoteUpdatedAt,
+      message: options.message,
+      force: options.force,
+    }));
+    if (committed) {
+      const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
+      const res = committed.response;
+      pushSpinner.stop(
+        true,
+        res.unchanged
+          ? `Nothing changed since the cloud version (${elapsed}s)`
+          : `Saved to Cloud as version ${String(res.commit).slice(0, 8)} in ${elapsed}s (${committed.uploaded} file(s) uploaded, ${(committed.uploadedBytes / 1024).toFixed(1)} KB)`
+      );
+      if (committed.failedEs5.length > 0) {
+        logger.warn(`${committed.failedEs5.length} file(s) did not compile and will not run in the published app:`);
+        for (const f of committed.failedEs5) {
+          console.log(`    ${colors.red}✖ ${f.path}${colors.reset} ${colors.darkGray}${f.message.split("\n")[0]}${colors.reset}`);
+        }
+      }
+      if (localConfig) {
+        saveLocalViewConfig(targetDir, {
+          ...localConfig,
+          files: committed.tracked,
+          headCommit: res.commit ?? localConfig.headCommit,
+          remoteUpdatedAt: res.updated_at ?? localConfig.remoteUpdatedAt,
+          lastSyncedAt: new Date().toISOString(),
+        });
+      }
+      logger.card("CLOUD SAVE SUMMARY", [
+        { label: "View Name", value: localConfig?.name || `View #${viewId}`, color: colors.bold + colors.white },
+        { label: "View ID", value: String(viewId), color: colors.sky },
+        { label: "Version", value: res.commit ? String(res.commit).slice(0, 12) : "-", color: colors.sky },
+        { label: "Message", value: res.message || "-" },
+        { label: "Files", value: `${committed.tracked.length} files (${(committed.totalBytes / 1024).toFixed(1)} KB)` },
+        { label: "Files Deleted", value: String(deleted.length) },
+        { label: "Status", value: "Saved (not published)", color: colors.emerald },
+      ]);
+      return;
+    }
+
     const failed: Array<{ path: string; message: string }> = [];
     const rawFilesPayload = compileAllEs5(
       files.map((f) => ({ path: f.path, content: f.content })),

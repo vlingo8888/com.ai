@@ -6,6 +6,7 @@ import { compileAllEs5 } from "../core/es5";
 import { studioEvent } from "../core/studio";
 import { collectProjectFiles, computeDeleted, recordSave } from "./save";
 import { buildStaticApp, STAGE_PERCENT, type StaticPublishStage } from "../core/static-build";
+import { collectPublicFiles, publicPayload, samePublicFiles } from "../core/public-files";
 
 const STAGE_LABEL: Record<StaticPublishStage, string> = {
   prepare: "Preparing",
@@ -21,18 +22,26 @@ const STAGE_LABEL: Record<StaticPublishStage, string> = {
 /**
  * The static publish: builds the app on this machine, and the server only stores the files.
  * Builds once more when the code changed on the server meanwhile (409). Resolves with true when
- * the published app already has this code.
+ * the published app already has this code (and these `public/` files).
+ *
+ * With `dir`, the project's `public/` folder is published too, served at the site root like
+ * Next.js (`public/figma/a.png` → `/figma/a.png`): only files the current deploy lacks are sent.
  */
 export async function publishStatic(
   client: NataApiClient,
   viewId: number,
-  onProgress: (stage: StaticPublishStage, percent: number) => void = () => {}
+  onProgress: (stage: StaticPublishStage, percent: number) => void = () => {},
+  dir?: string
 ): Promise<boolean> {
   const report = (stage: StaticPublishStage) => onProgress(stage, STAGE_PERCENT[stage]);
+  const publicFiles = dir ? collectPublicFiles(dir) : null;
   for (let attempt = 1; ; attempt++) {
     report("prepare");
     const prepared = await client.prepareStaticPublish(viewId);
-    if (prepared.unchanged) {
+    // A publisher without `public/` support does not send the field: send nothing then
+    const currentPublic = prepared.public as Record<string, string> | undefined;
+    const withPublic = publicFiles && currentPublic ? publicFiles : null;
+    if (prepared.unchanged && (!withPublic || samePublicFiles(withPublic, currentPublic!))) {
       report("done");
       return true;
     }
@@ -44,6 +53,7 @@ export async function publishStatic(
       throw new Error(`Build failed:\n${errors.join("\n")}`);
     }
     report("upload");
+    if (withPublic) payload.public = publicPayload(withPublic, currentPublic!);
     const res = await client.uploadStaticPublish(viewId, payload);
     if (res.status === "conflict" && attempt < 2) continue;
     if (res.status === "conflict") throw new Error("The code changed on the server during the publish; run `com publish` again");
@@ -149,7 +159,7 @@ export async function publishCommand(options: PublishOptions = {}) {
     const unchanged = await publishStatic(client, viewId, (stage, percent) => {
       studioEvent({ type: "publish-progress", stage, percent });
       pubSpinner.update(`Publishing View #${viewId} ${colors.bold}${percent}%${colors.reset} ${colors.darkGray}${STAGE_LABEL[stage]}${colors.reset}`);
-    });
+    }, targetDir);
 
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
     pubSpinner.stop(

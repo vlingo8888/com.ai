@@ -21,6 +21,8 @@ export interface LocalViewConfig {
   lastSyncedAt?: string;
   /** Server `updated_at` of the files as of the last clone/save. */
   remoteUpdatedAt?: string;
+  /** Cloud version (commit id) of the files as of the last clone/save; newer servers only. */
+  headCommit?: string;
   files: Array<{
     path: string;
     checksum?: string;
