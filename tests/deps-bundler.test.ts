@@ -176,6 +176,28 @@ describe.each(BUNDLERS)("deps bundler: bundleDependency (%s)", (_name, bundler) 
     expect(readFileSync(reactFile, "utf-8")).toContain("Math.random");
   });
 
+  // react-day-picker's shape: a bundled file (`classes/index.js`) has `export * from` a file the package
+  // exports as another specifier. Bun.build re-exported an undefined namespace (`Can't find variable: Wr`)
+  mkdirSync(join(dir, "node_modules/dp/dist/classes"), { recursive: true });
+  writeFileSync(
+    join(dir, "node_modules/dp/package.json"),
+    JSON.stringify({ name: "dp", type: "module", exports: { ".": "./dist/index.js", "./lib": "./dist/classes/Lib.js" } }),
+  );
+  writeFileSync(join(dir, "node_modules/dp/dist/index.js"), 'export * from "./classes/index.js";\nexport const own = 1;\n');
+  writeFileSync(join(dir, "node_modules/dp/dist/classes/index.js"), 'export * from "./Lib.js";\nexport * from "./Week.js";\n');
+  writeFileSync(join(dir, "node_modules/dp/dist/classes/Lib.js"), 'export * from "./locale.js";\nexport class Lib {}\nexport const defaultLib = new Lib();\n');
+  writeFileSync(join(dir, "node_modules/dp/dist/classes/locale.js"), "export const enUS = {};\n");
+  writeFileSync(join(dir, "node_modules/dp/dist/classes/Week.js"), "export class Week {}\n");
+
+  it.skipIf(!!bundler.rolldown)("names each export of a sibling file re-exported with export * from a bundled file", async () => {
+    const outFile = join(dir, "out/dp.js");
+    await bundleDependency({ spec: "dp", outFile, resolveDir: dir, ...bundler });
+    const code = readFileSync(outFile, "utf-8");
+    expect(code).toMatch(/import \{[^}]*\bLib\b[^}]*\bdefaultLib\b[^}]*\benUS\b[^}]*\} from "\/_nata\/deps\/dp\/lib"/);
+    const exported = code.slice(code.lastIndexOf("export {"));
+    for (const name of ["Lib", "defaultLib", "enUS", "Week", "own"]) expect(exported).toMatch(new RegExp(`\\b${name}\\b`));
+  });
+
   // konva's shape: wildcard `./lib/*` exports, the root reaches lib/_Core.js, a binding (react-konva)
   // imports `kv/lib/Core.js`, which reaches the same lib/_Core.js
   mkdirSync(join(dir, "node_modules/kv/lib"), { recursive: true });

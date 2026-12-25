@@ -2,6 +2,7 @@
 // app's Publish button. The publisher serves its builder (builder.mjs); here it runs in Bun on
 // native engines instead of esbuild-wasm: Rolldown (Rust) bundles and tree-shakes the app with its
 // npm packages, the engine's tailwind-rs compiles the CSS. The server only stores the files.
+import { readCounted, stallGuard } from "./api";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
@@ -32,17 +33,29 @@ export interface StaticPrepared {
   [key: string]: unknown;
 }
 
+/** Bytes downloaded so far in the current stage (no total = size unknown) */
+export type OnReceived = (receivedBytes: number, totalBytes?: number) => void;
+
 /** Downloads `url` once into the cache (files there never change: their names carry a version or hash). */
-async function cached(url: string, file: string): Promise<string> {
+async function cached(url: string, file: string, onReceived: OnReceived = () => {}): Promise<string> {
   const path = join(CACHE_DIR, file);
   if (existsSync(path)) return path;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Cannot download ${url} (${res.status})`);
-  mkdirSync(join(path, ".."), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, new Uint8Array(await res.arrayBuffer()));
-  renameSync(tmp, path);
-  return path;
+  const guard = stallGuard();
+  try {
+    const res = await fetch(url, { signal: guard.signal });
+    if (!res.ok) throw new Error(`Cannot download ${url} (${res.status})`);
+    mkdirSync(join(path, ".."), { recursive: true });
+    const tmp = `${path}.${process.pid}.tmp`;
+    const body = await readCounted(res, (received, total) => {
+      guard.moved();
+      onReceived(received, total);
+    });
+    writeFileSync(tmp, body);
+    renameSync(tmp, path);
+    return path;
+  } finally {
+    guard.done();
+  }
 }
 
 const ROLLDOWN_VERSION = "1.2.13";
@@ -143,6 +156,8 @@ export interface StaticBuildOptions {
    * publisher's builder and the web publish stay as they are. Resolves with the source to build.
    */
   patchRuntime?: (name: string, source: string) => string;
+  /** `NEXT_PUBLIC_*` values of this machine (`public-env.ts`), written into the published pages */
+  publicEnv?: Record<string, string>;
 }
 
 /** A copy of the builder that passes each runtime file through `globalThis.__COM_RUNTIME_PATCH__`. */
@@ -170,18 +185,41 @@ function patchableBuilder(builderPath: string): string {
  */
 export async function buildStaticApp(
   prepared: StaticPrepared,
-  onStage: (stage: StaticPublishStage) => void,
+  onStage: (stage: StaticPublishStage, receivedBytes?: number, totalBytes?: number) => void,
   options: StaticBuildOptions = {}
 ): Promise<any> {
   ensureDecompressionStream();
-  const downloaded = await cached(prepared.builderUrl, `builder/${prepared.builderUrl.split("/").pop()}`);
+  const downloaded = await cached(prepared.builderUrl, `builder/${prepared.builderUrl.split("/").pop()}`, (received, total) =>
+    onStage("prepare", received, total)
+  );
   const { buildApp } = await import(options.patchRuntime ? patchableBuilder(downloaded) : downloaded);
   onStage("compiler");
   const esbuild = await createRolldownEsbuild(await rolldownModule());
   (globalThis as any).__COM_RUNTIME_PATCH__ = options.patchRuntime;
   try {
-    return await buildApp(prepared, { esbuild, compileTailwind, tarballCache, onProgress: onStage });
+    let stage: StaticPublishStage = "compiler";
+    let packageBytes = 0;
+    return await buildApp(prepared, {
+      esbuild,
+      compileTailwind,
+      publicEnv: options.publicEnv,
+      // Only packages just downloaded are stored: their sizes are the download so far
+      tarballCache: {
+        get: (key: string) => tarballCache.get(key),
+        put: (key: string, bytes: Uint8Array) => {
+          tarballCache.put(key, bytes);
+          onStage(stage, (packageBytes += bytes.byteLength));
+        },
+      },
+      onProgress: (next: StaticPublishStage) => onStage((stage = next)),
+    });
   } finally {
     delete (globalThis as any).__COM_RUNTIME_PATCH__;
   }
+}
+
+/** The errors of a failed build as `file:line: message` lines (COM Studio recognises this form) */
+export function buildFailure(payload: { errors?: Array<{ text: string; file?: string; line?: number }> }): Error {
+  const lines = (payload.errors ?? []).slice(0, 10).map((e) => (e.file ? `${e.file}${e.line ? `:${e.line}` : ""}: ${e.text}` : e.text));
+  return new Error(`Build failed:\n${lines.join("\n")}`);
 }

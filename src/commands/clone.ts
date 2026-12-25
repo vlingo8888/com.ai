@@ -1,6 +1,6 @@
 import { join, dirname, resolve, relative } from "path";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "fs";
-import { NataApiClient } from "../core/api";
+import { NataApiClient, failureHint } from "../core/api";
 import { saveLocalViewConfig, LocalViewConfig } from "../core/config";
 import { setupProjectEnvironment } from "../package-manager";
 import { generateAgentsGuide, generateFlutterAgentsGuide, isFlutterProject, writeAgentsGuide } from "../templates/ai_guidelines";
@@ -41,7 +41,7 @@ export async function cloneView(viewIdArg: string | number, options: CloneOption
     try {
       viewDetails = await client.getViewDetails(viewId);
     } catch {}
-    const head = await client.getHeadCommit(viewId).catch(() => null);
+    const head = await client.getHeadCommit(viewId);
     if (head?.id) {
       downloaded = await downloadCommit(client, viewId, head);
       headCommit = head.id;
@@ -56,7 +56,7 @@ export async function cloneView(viewIdArg: string | number, options: CloneOption
     spinner.stop(true, `Successfully fetched project metadata & source tree (${((Date.now() - fetchStart) / 1000).toFixed(2)}s)`);
   } catch (error: any) {
     spinner.stop(false, `Failed to load View #${viewId}`);
-    logger.error(error.message, "Verify network connectivity or authenticate using `com login`");
+    logger.error(error.message, failureHint(error.message));
     process.exit(1);
   }
 
@@ -168,7 +168,9 @@ export async function cloneView(viewIdArg: string | number, options: CloneOption
 
   // AGENTS.md: the guide for AI coding assistants (one file; Flutter apps get their own guide)
   const guideName = viewDetails?.name || `View #${viewId}`;
-  await writeAgentsGuide(targetDir, flutter ? generateFlutterAgentsGuide(guideName, viewId) : generateAgentsGuide(guideName, viewId));
+  // The app's own AGENTS.md (it may hold rules people added) is kept: a fresh one here would be saved over it
+  const cloudGuide = files.find((f: { path: string; content?: string }) => f.path.replace(/^\.?\//, "") === "AGENTS.md")?.content;
+  await writeAgentsGuide(targetDir, cloudGuide?.trim() ? cloudGuide : flutter ? generateFlutterAgentsGuide(guideName, viewId) : generateAgentsGuide(guideName, viewId));
 
   // Types of the view's database schema (read only: nothing is written to .env)
   let dbStatusLabel = "No database configured";

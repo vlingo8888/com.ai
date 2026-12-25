@@ -120,14 +120,16 @@ function Redirect({ to }) {
 export class RedirectBoundary extends Component {
   constructor(props) {
     super(props);
-    this.state = { to: null };
+    this.state = { to: null, resetKey: props.resetKey };
   }
   static getDerivedStateFromError(error) {
     if (isRedirectError(error)) return { to: redirectTarget(error) };
     throw error;
   }
-  componentDidUpdate(prev) {
-    if (this.state.to && prev.children !== this.props.children) this.setState({ to: null });
+  static getDerivedStateFromProps(props, state) {
+    // The page redirected to has arrived. The children say nothing: a reused root layout is the same element
+    if (props.resetKey !== state.resetKey) return { to: null, resetKey: props.resetKey };
+    return null;
   }
   render() {
     return this.state.to ? createElement(Redirect, { to: this.state.to }) : this.props.children;
@@ -146,7 +148,8 @@ export function TemplateBoundary({ depth, children }) {
 
 /** The whole page: providers around the root segment node (identical in SSR and in the browser) */
 export function AppRoot({ nodes, keys, selected, router }) {
-  const tree = createElement(SelectedLayoutContext.Provider, { value: (selected && selected[0]) || [] }, createElement(RedirectBoundary, null, nodes[0] ?? null));
+  // `nodes` is a new array for every page the router shows, even when only the query string changed
+  const tree = createElement(SelectedLayoutContext.Provider, { value: (selected && selected[0]) || [] }, createElement(RedirectBoundary, { resetKey: nodes }, nodes[0] ?? null));
   return createElement(
     RouterContext.Provider,
     { value: router },

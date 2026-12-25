@@ -71,7 +71,7 @@ export function buildBunTestArgs(pattern?: string, options: TestOptions = {}): s
   return args;
 }
 
-import { ensureRuntimeEnvironment } from "../core/runtime";
+import { ensureTestRuntime } from "../core/runtime";
 
 /**
  * Entry file of this CLI's `@pglite/core`, for the in-memory database of `.nata/core.ts`: projects do
@@ -94,10 +94,11 @@ export async function testCommand(rawArgs: string[] = [], options: TestOptions =
   const projectDir = resolve(process.cwd(), options.dir || ".");
 
   // Packages (from the shared store when there is no node_modules), then the runtime files
-  // (.nata/core.ts & the `core` package) for testing
+  // for testing (.nata/test: a preview may be running on .nata/core.ts)
   await ensurePackages(projectDir, { quiet: true });
+  let tsconfig: string | null = null;
   try {
-    ensureRuntimeEnvironment(projectDir);
+    tsconfig = ensureTestRuntime(projectDir);
   } catch {}
 
   // If pattern not explicitly passed in options, check if first positional arg is a pattern
@@ -107,6 +108,7 @@ export async function testCommand(rawArgs: string[] = [], options: TestOptions =
   }
 
   const bunArgs = buildBunTestArgs(pattern, options);
+  if (tsconfig) bunArgs.splice(1, 0, `--tsconfig-override=${tsconfig}`);
   const hasSchema = existsSync(join(projectDir, "schema.sql"));
 
   if (!options.json) {

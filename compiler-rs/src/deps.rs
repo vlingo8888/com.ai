@@ -8,13 +8,14 @@
 //!   a hard link to the machine-wide copy in `~/.com/cache/deps/` that other projects reuse (cleared
 //!   with `com cache clean`); every other bare import inside it stays
 //!   external and points back to `/_nata/deps/...`, so each package (React especially) exists once.
-//! - If the package cannot be installed (offline, unknown name) the request falls back to esm.sh.
+//! - If the package cannot be installed (offline) the request falls back to esm.sh; a package npm does
+//!   not have is an error that names it.
 
 use axum::body::Bytes;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 type FileStamp = (u64, u128);
 
@@ -83,7 +84,7 @@ pub fn installed_version(root: &Path, name: &str) -> Option<String> {
 /// CommonJS file that re-exports another (react-server-dom-webpack/client.browser) were lost; v11: files
 /// several entries of a package reach without it exporting them are shared, so react-aria's entries use
 /// the same React contexts)
-const BUNDLE_FORMAT: &str = "v11";
+const BUNDLE_FORMAT: &str = "v12";
 
 /// Where the bundled module for `spec` at `version` is cached
 pub fn cache_path(root: &Path, spec: &str, version: &str) -> PathBuf {
@@ -115,19 +116,119 @@ pub fn esm_sh_url(spec: &str) -> String {
     format!("https://esm.sh/{spec}?external=react,react-dom")
 }
 
-fn install_locks() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+/// Installs of one project. They all rewrite package.json, the lockfile and the links, so they run one
+/// at a time (several `com pkg add` at once lost each other's entries); names asked for while one runs go
+/// together in the next.
+#[derive(Default)]
+struct ProjectInstalls {
+    running: tokio::sync::Mutex<()>,
+    /// Package names, and whether the worker restarts once they are there
+    waiting: Mutex<Vec<(String, bool)>>,
+    failed: Mutex<Vec<InstallFailure>>,
+    /// package.json as the last install (or the start of `com dev`) left it, see `manifest_changed`
+    manifest: Mutex<Option<serde_json::Value>>,
 }
 
-fn failed_installs() -> &'static Mutex<HashSet<String>> {
-    static FAILED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    FAILED.get_or_init(|| Mutex::new(HashSet::new()))
+fn project_installs(root: &Path) -> Arc<ProjectInstalls> {
+    static INSTALLS: OnceLock<Mutex<HashMap<PathBuf, Arc<ProjectInstalls>>>> = OnceLock::new();
+    let root = crate::rpc::canonicalize(&root).unwrap_or_else(|_| root.to_path_buf());
+    INSTALLS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).entry(root).or_default().clone()
+}
+
+/// How long the requests of a page that starts loading are gathered into one install
+const GATHER_INSTALLS: Duration = Duration::from_millis(60);
+/// An install that never ends must not block every later one (the CLI has shorter limits per step)
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// A failed install (offline, registry down) is tried again by the next request after this
+const RETRY_FAILED: Duration = Duration::from_secs(30);
+/// …and a package npm does not have after this (or once package.json changes)
+const RETRY_NOT_FOUND: Duration = Duration::from_secs(300);
+
+static INSTALLS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a package install runs now: requests in the worker may be waiting for it
+pub fn install_running() -> bool {
+    INSTALLS_RUNNING.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+static INSTALLS_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn installs_started() -> usize {
+    INSTALLS_STARTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Why a package could not be installed
+#[derive(Debug, Clone)]
+pub struct InstallFailure {
+    /// `name`, or `name@version` for a version asked for exactly
+    pub spec: String,
+    at: Instant,
+    /// For the person looking at the page
+    pub message: String,
+    /// npm answered that this very package does not exist
+    pub not_found: bool,
+    /// A module on the server needs it: pages fail without it
+    server: bool,
+}
+
+impl InstallFailure {
+    fn expired(&self) -> bool {
+        self.at.elapsed() >= if self.not_found { RETRY_NOT_FOUND } else { RETRY_FAILED }
+    }
+}
+
+fn failed_recently(installs: &ProjectInstalls, spec: &str) -> bool {
+    installs.failed.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|f| f.spec == spec && !f.expired())
+}
+
+/// The failed install of `name`, if its last attempt failed
+pub fn failure_of(root: &Path, name: &str) -> Option<InstallFailure> {
+    let installs = project_installs(root);
+    let failed = installs.failed.lock().unwrap_or_else(|e| e.into_inner());
+    failed.iter().find(|f| split_version(&f.spec).0 == name).cloned()
+}
+
+/// The first install that failed and was not repaired since
+pub fn first_failure(root: &Path) -> Option<InstallFailure> {
+    project_installs(root).failed.lock().unwrap_or_else(|e| e.into_inner()).first().cloned()
+}
+
+/// `react@19.3.0` → (`react`, `19.3.0`), `@scope/pkg` → (`@scope/pkg`, none)
+fn split_version(spec: &str) -> (&str, Option<&str>) {
+    match spec.char_indices().skip(1).find(|(_, c)| *c == '@') {
+        Some((at, _)) => (&spec[..at], Some(&spec[at + 1..])),
+        None => (spec, None),
+    }
+}
+
+/// Whether `spec` (`name` or `name@version`) is installed
+fn present(root: &Path, spec: &str) -> bool {
+    let (name, version) = split_version(spec);
+    match (installed_version(root, name), version) {
+        (Some(installed), Some(version)) => installed == version,
+        (installed, _) => installed.is_some(),
+    }
+}
+
+const DEPENDENCIES: [&str; 3] = ["dependencies", "devDependencies", "optionalDependencies"];
+
+fn read_manifest(root: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(root.join("package.json")).ok()?).ok()
+}
+
+/// Whether package.json already asks for `spec`: then what it declares is installed. Adding it again
+/// would move it to the latest version (`react` ahead of `react-dom`, and no page renders)
+fn declared(manifest: &serde_json::Value, spec: &str) -> bool {
+    let (name, version) = split_version(spec);
+    DEPENDENCIES
+        .iter()
+        .filter_map(|k| manifest[*k][name].as_str())
+        .any(|range| version.is_none_or(|v| v == range))
 }
 
 /// Installs `name` with `bun add` unless it is already present; returns the installed version.
-/// Concurrent requests for the same package wait for a single install; a failed install is not
-/// retried during this process (the esm.sh fallback is used instead).
+/// Concurrent requests wait for a single install; a failed one is not retried for a while (the esm.sh
+/// fallback is used instead).
 pub async fn ensure_installed(root: &Path, name: &str) -> Option<String> {
     install(root, name, true).await
 }
@@ -135,60 +236,298 @@ pub async fn ensure_installed(root: &Path, name: &str) -> Option<String> {
 /// `ensure_installed` for a module the worker is waiting on (module_server.rs): the worker is not
 /// restarted, since it is in the middle of loading that module and has cached no failure yet
 pub async fn ensure_installed_for_worker(root: &Path, name: &str) -> Option<String> {
-    install(root, name, false).await
+    let version = install(root, name, false).await;
+    if version.is_none() {
+        let installs = project_installs(root);
+        for failure in installs.failed.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|f| f.spec == name) {
+            failure.server = true;
+        }
+    }
+    version
 }
 
 async fn install(root: &Path, name: &str, restart_worker: bool) -> Option<String> {
     if let Some(version) = installed_version(root, name) {
         return Some(version);
     }
-    if failed_installs().lock().map(|f| f.contains(name)).unwrap_or(false) {
+    let installs = project_installs(root);
+    if failed_recently(&installs, name) {
         return None;
     }
-    let lock = install_locks().lock().unwrap_or_else(|e| e.into_inner()).entry(name.to_string()).or_default().clone();
-    let _guard = lock.lock().await;
-    if let Some(version) = installed_version(root, name) {
-        return Some(version);
-    }
+    installs.waiting.lock().unwrap_or_else(|e| e.into_inner()).push((name.to_string(), restart_worker));
+    // A task of its own: the request is dropped when the browser reloads, and the install must keep the
+    // lock until it ends
+    let task = tokio::spawn(install_waiting(installs, root.to_path_buf(), name.to_string(), restart_worker));
+    let _ = task.await;
+    installed_version(root, name)
+}
 
-    crate::term::event(&format!("Installing {name}..."));
-    let started = std::time::Instant::now();
-    let Some(mut cmd) = add_command(root, &[name], false) else {
-        crate::term::warn(&format!("Could not install {name} into the shared store (run `com pkg add {name}`), loading it from esm.sh instead"));
-        if let Ok(mut failed) = failed_installs().lock() {
-            failed.insert(name.to_string());
+/// Installs every name waiting, unless an install before this one took `name` along
+async fn install_waiting(installs: Arc<ProjectInstalls>, root: PathBuf, name: String, restart_worker: bool) {
+    let guard = installs.running.lock().await;
+    let is_waiting = || installs.waiting.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(n, _)| *n == name);
+    if !is_waiting() {
+        return;
+    }
+    tokio::time::sleep(GATHER_INSTALLS).await;
+    let batch = std::mem::take(&mut *installs.waiting.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut names: Vec<String> = Vec::new();
+    for (name, _) in &batch {
+        if !names.contains(name) && !present(&root, name) && !failed_recently(&installs, name) {
+            names.push(name.clone());
         }
-        return None;
-    };
-    cmd.current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-    crate::worker_pool::apply_runner_env(&mut cmd, root);
-    let result = cmd.output().await;
+    }
+    if names.is_empty() {
+        return;
+    }
+    let done = add_packages(&installs, &root, names, false).await;
+    // Before the restart: requests it waits for may be waiting to install something themselves
+    drop(guard);
+    if done.installed && restart_worker {
+        crate::worker_pool::restart(&root).await;
+    } else if done.installed && (done.retried || batch.iter().any(|(_, restart)| *restart)) {
+        // The worker itself waits for this install: it restarts once that request has ended
+        tokio::spawn(async move { crate::worker_pool::restart(&root).await });
+    }
+}
 
-    match (result, installed_version(root, name)) {
-        (Ok(out), Some(version)) if out.status.success() => {
-            crate::term::success(&format!(
-                "Installed {name}@{version} in {}",
-                crate::term::format_ms(started.elapsed().as_secs_f64() * 1000.0)
-            ));
-            // The resolvers (and the worker) may have cached a failed resolution of this package
+struct Added {
+    installed: bool,
+    /// Some had failed before: the worker may remember that
+    retried: bool,
+}
+
+/// Installs `specs` in one command, with `ProjectInstalls::running` held. npm refuses the whole command
+/// for one unknown package: the others are then installed without it.
+async fn add_packages(installs: &ProjectInstalls, root: &Path, specs: Vec<String>, dev: bool) -> Added {
+    let mut left = specs;
+    let mut added = Added { installed: false, retried: false };
+    let before = read_manifest(root).unwrap_or_default();
+    let mut installed: Vec<(String, String)> = Vec::new();
+    while !left.is_empty() {
+        crate::term::event(&format!("Installing {}...", left.join(", ")));
+        let started = std::time::Instant::now();
+        let manifest = read_manifest(root).unwrap_or_default();
+        let new: Vec<&str> = left.iter().map(String::as_str).filter(|spec| !declared(&manifest, spec)).collect();
+        let command = if new.is_empty() { install_command(root) } else { add_command(root, &new, dev) };
+        let output = run_install(command, root).await;
+        let (done, missing): (Vec<String>, Vec<String>) = left.into_iter().partition(|spec| present(root, spec));
+        if !done.is_empty() {
+            let names: Vec<String> = done.iter().map(|s| format!("{}@{}", split_version(s).0, installed_version(root, split_version(s).0).unwrap_or_default())).collect();
+            crate::term::success(&format!("Installed {} in {}", names.join(", "), crate::term::format_ms(started.elapsed().as_secs_f64() * 1000.0)));
+            // The resolvers may have cached a failed resolution of these packages
             crate::resolver::oxc::invalidate(root);
-            if restart_worker {
-                crate::worker_pool::restart(root).await;
-            }
-            Some(version)
+            let mut failed = installs.failed.lock().unwrap_or_else(|e| e.into_inner());
+            added.installed = true;
+            added.retried |= failed.iter().any(|f| done.contains(&f.spec));
+            failed.retain(|f| !done.contains(&f.spec));
+            installed.extend(done.iter().map(|s| split_version(s).0).filter_map(|name| Some((name.to_string(), installed_version(root, name)?))));
         }
-        (result, _) => {
-            let detail = match result {
-                Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                Err(e) => e.to_string(),
-            };
-            crate::term::warn(&format!("Could not install {name}, loading it from esm.sh instead: {detail}"));
-            if let Ok(mut failed) = failed_installs().lock() {
-                failed.insert(name.to_string());
-            }
-            None
+        if missing.is_empty() {
+            break;
+        }
+        let problems = install_problems(&output);
+        let (bad, rest): (Vec<String>, Vec<String>) =
+            missing.into_iter().partition(|spec| problems.iter().any(|p| p.package() == split_version(spec).0));
+        // Nothing to try again without: the failure is everyone's (offline, or a wrong entry of package.json)
+        let (bad, rest) = if bad.is_empty() { (rest, Vec::new()) } else { (bad, rest) };
+        note_failures(installs, &bad, &problems, &output);
+        left = rest;
+    }
+    // Someone else may have edited the file meanwhile: that change is for `manifest_changed` to install
+    if let Some(after) = read_manifest(root) {
+        let mut known = installs.manifest.lock().unwrap_or_else(|e| e.into_inner());
+        if known.as_ref().is_none_or(|known| only_added(known, &before, &after, &installed)) {
+            *known = Some(manifest_state(after));
         }
     }
+    added
+}
+
+/// Whether `after` differs from the state `known` only by the entries of the packages just `installed` (name
+/// and version), which the install wrote (`^version`), or found in the file `before` it
+fn only_added(known: &serde_json::Value, before: &serde_json::Value, after: &serde_json::Value, installed: &[(String, String)]) -> bool {
+    let own: Vec<&str> = installed
+        .iter()
+        .filter(|(name, version)| {
+            DEPENDENCIES.iter().all(|k| {
+                let entry = &after[*k][name.as_str()];
+                *entry == before[*k][name.as_str()] || entry.as_str().is_some_and(|range| range.trim_start_matches('^') == version)
+            })
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let others = |state: serde_json::Value| {
+        let mut state = state;
+        for key in DEPENDENCIES {
+            let Some(entries) = state.get_mut(key).and_then(|v| v.as_object_mut()) else { continue };
+            entries.retain(|name, _| !own.contains(&name.as_str()));
+            if entries.is_empty() {
+                state.as_object_mut().map(|fields| fields.remove(key));
+            }
+        }
+        state
+    };
+    others(known.clone()) == others(manifest_state(after.clone()))
+}
+
+/// Runs an install command; returns what it printed, without colors and progress. `None` when the project
+/// is on the shared store and the CLI is unknown
+async fn run_install(command: Option<crate::platform::process::Command>, root: &Path) -> String {
+    let Some(mut cmd) = command else {
+        return "the com CLI was not found (run `com pkg install`)".to_string();
+    };
+    // The CLI reports to stdout, `bun add` to stderr
+    cmd.current_dir(root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    crate::worker_pool::apply_runner_env(&mut cmd, root);
+    INSTALLS_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    INSTALLS_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let result = tokio::time::timeout(INSTALL_TIMEOUT, cmd.output()).await;
+    INSTALLS_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    match result {
+        Ok(Ok(out)) => plain_output(&format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => format!("did not finish in {}s", INSTALL_TIMEOUT.as_secs()),
+    }
+}
+
+/// Command output as text: no escape sequences, spinner frames or repeated lines
+fn plain_output(text: &str) -> String {
+    static ESCAPES: OnceLock<regex::Regex> = OnceLock::new();
+    let text = ESCAPES.get_or_init(|| regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").unwrap()).replace_all(text, "");
+    let mut lines: Vec<&str> = Vec::new();
+    for line in text.split(['\n', '\r']).map(str::trim) {
+        // Spinner frames are braille characters
+        if !line.is_empty() && !line.starts_with(|c| ('\u{2800}'..='\u{28ff}').contains(&c)) && !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+/// What npm said about a package
+#[derive(Debug, PartialEq)]
+enum InstallProblem {
+    NotFound(String),
+    NoVersion(String, String),
+}
+
+impl InstallProblem {
+    fn package(&self) -> &str {
+        match self {
+            InstallProblem::NotFound(name) | InstallProblem::NoVersion(name, _) => name,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            InstallProblem::NotFound(name) => format!("Gói \"{name}\" không có trên npm (404)"),
+            InstallProblem::NoVersion(name, range) => format!("Gói \"{name}\" không có phiên bản \"{range}\" trên npm"),
+        }
+    }
+}
+
+fn install_problems(output: &str) -> Vec<InstallProblem> {
+    static NOT_FOUND: OnceLock<regex::Regex> = OnceLock::new();
+    static NO_VERSION: OnceLock<regex::Regex> = OnceLock::new();
+    // error: GET https://registry.npmjs.org/@scope%2fname - 404
+    let not_found = NOT_FOUND.get_or_init(|| regex::Regex::new(r"GET \S+?/((?:@[^/\s%]+(?:/|%2[fF]))?[^/\s%@]+) - 404").unwrap());
+    // error: No version matching "^99.0.0" found for specifier "clsx" (but package exists)
+    let no_version = NO_VERSION.get_or_init(|| regex::Regex::new(r#"No version matching "([^"]+)" found for specifier "([^"]+)""#).unwrap());
+    not_found
+        .captures_iter(output)
+        .map(|c| InstallProblem::NotFound(c[1].replace("%2f", "/").replace("%2F", "/")))
+        .chain(no_version.captures_iter(output).map(|c| InstallProblem::NoVersion(c[2].to_string(), c[1].to_string())))
+        .collect()
+}
+
+/// Remembers why `specs` could not be installed, and says it in the log
+fn note_failures(installs: &ProjectInstalls, specs: &[String], problems: &[InstallProblem], output: &str) {
+    const OFFLINE: [&str; 8] = ["ConnectionRefused", "FailedToOpenSocket", "ENOTFOUND", "Timeout", "did not finish", "did not answer", "Unable to connect", "ConnectionClosed"];
+    // The lines that say what went wrong, not every step before them
+    let errors: Vec<&str> = output.lines().filter(|l| l.starts_with("error") || l.contains(" 404")).collect();
+    let detail = if errors.is_empty() { output.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect() } else { errors };
+    let detail = detail.into_iter().take(4).collect::<Vec<_>>().join(" · ");
+    let mut failed = installs.failed.lock().unwrap_or_else(|e| e.into_inner());
+    for spec in specs {
+        let name = split_version(spec).0;
+        let own = problems.iter().find(|p| p.package() == name);
+        let message = match own.or(problems.first()) {
+            Some(problem) => problem.message(),
+            None if OFFLINE.iter().any(|word| output.contains(word)) => format!("Chưa tải được gói \"{name}\" từ npm: máy chưa vào được mạng, hoặc npm không trả lời"),
+            None => format!("Chưa cài được gói \"{name}\""),
+        };
+        crate::term::warn(&format!("Could not install {spec}: {}", if detail.is_empty() { "no reason given" } else { &detail }));
+        let server = failed.iter().any(|f| f.spec == *spec && f.server);
+        failed.retain(|f| f.spec != *spec);
+        failed.push(InstallFailure {
+            spec: spec.clone(),
+            at: Instant::now(),
+            message,
+            not_found: matches!(own, Some(InstallProblem::NotFound(_))),
+            server,
+        });
+    }
+}
+
+/// Tries again the packages server modules lack, once their failure is old enough: the worker remembers a
+/// module that failed to load, and would never ask for them itself
+pub async fn retry_server_packages(root: &Path) {
+    let due: Vec<String> = {
+        let installs = project_installs(root);
+        let failed = installs.failed.lock().unwrap_or_else(|e| e.into_inner());
+        let due = failed.iter().filter(|f| f.server && f.expired() && split_version(&f.spec).1.is_none()).map(|f| f.spec.clone());
+        // Only what a file still imports: the page waits for the install. After a restart no file is known,
+        // and the new worker asks by itself
+        let graph = crate::module_graph::for_root(root);
+        let graph = graph.read().unwrap_or_else(|e| e.into_inner());
+        due.filter(|name| graph.needs_package(name)).collect()
+    };
+    futures_util::future::join_all(due.iter().map(|name| install(root, name, true))).await;
+}
+
+/// What packages and their resolution depend on in package.json, whatever the formatting
+fn manifest_state(mut manifest: serde_json::Value) -> serde_json::Value {
+    const UNRELATED: [&str; 5] = ["name", "version", "description", "private", "scripts"];
+    if let Some(fields) = manifest.as_object_mut() {
+        fields.retain(|key, _| !UNRELATED.contains(&key.as_str()));
+    }
+    manifest
+}
+
+/// Called when `com dev` starts watching: later changes of package.json are compared with this one
+pub fn watch_manifest(root: &Path) {
+    if let Some(manifest) = read_manifest(root) {
+        *project_installs(root).manifest.lock().unwrap_or_else(|e| e.into_inner()) = Some(manifest_state(manifest));
+    }
+}
+
+/// package.json was written: installs what it declares now. Returns `false` when nothing changed since the
+/// engine's own last install, which writes the file too (`com pkg add`).
+pub async fn manifest_changed(root: &Path) -> bool {
+    let installs = project_installs(root);
+    // An install in progress is what wrote it, most of the time: it remembers the result before it ends
+    let _guard = installs.running.lock().await;
+    // Read once: an edit made while this install runs is a change of its own. `None` while the file is being
+    // written, or not valid JSON
+    let Some(manifest) = read_manifest(root) else { return false };
+    let state = manifest_state(manifest.clone());
+    if installs.manifest.lock().unwrap_or_else(|e| e.into_inner()).as_ref() == Some(&state) {
+        return false;
+    }
+    crate::term::event("package.json changed, installing its packages...");
+    let output = run_install(install_command(root), root).await;
+    installs.failed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let missing: Vec<String> = ["dependencies", "devDependencies"]
+        .iter()
+        .flat_map(|k| manifest[*k].as_object().into_iter().flatten().map(|(name, _)| name.clone()))
+        .filter(|name| !present(root, name))
+        .collect();
+    if !missing.is_empty() {
+        note_failures(&installs, &missing, &install_problems(&output), &output);
+    }
+    *installs.manifest.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+    true
 }
 
 /// `bun add` (`node_modules`), or `com pkg add` for a project on the shared store; `None` when the
@@ -206,69 +545,50 @@ fn add_command(root: &Path, specs: &[&str], dev: bool) -> Option<crate::platform
     Some(cmd)
 }
 
+/// `bun install`, or `com pkg install` on the shared store: what package.json declares, at its versions
+fn install_command(root: &Path) -> Option<crate::platform::process::Command> {
+    if crate::store::uses_store(root) {
+        return crate::store::install_command(root);
+    }
+    let mut cmd = crate::rpc::bun_command();
+    cmd.arg("install");
+    Some(cmd)
+}
+
+/// Installs the specs (`name` or `name@version`) that are missing, all in one command, then restarts the
+/// worker; returns whether all of them are there
+async fn ensure_specs(root: &Path, specs: Vec<String>, dev: bool) -> bool {
+    let missing = |installs: &ProjectInstalls| -> Vec<String> {
+        specs.iter().filter(|s| !present(root, s) && !failed_recently(installs, s)).cloned().collect()
+    };
+    let installs = project_installs(root);
+    if missing(&installs).is_empty() {
+        return specs.iter().all(|s| present(root, s));
+    }
+    let (root_buf, wanted) = (root.to_path_buf(), specs.clone());
+    let task = tokio::spawn(async move {
+        let guard = installs.running.lock().await;
+        let left: Vec<String> = wanted.into_iter().filter(|s| !present(&root_buf, s) && !failed_recently(&installs, s)).collect();
+        let added = add_packages(&installs, &root_buf, left, dev).await;
+        drop(guard);
+        if added.installed {
+            crate::worker_pool::restart(&root_buf).await;
+        }
+    });
+    let _ = task.await;
+    specs.iter().all(|s| present(root, s))
+}
+
 /// Installs `name@version` unless exactly that version is present (packages that must match another
 /// package's version, like `react-server-dom-webpack` and `react`)
 pub async fn ensure_version(root: &Path, name: &str, version: &str) -> bool {
-    if installed_version(root, name).as_deref() == Some(version) {
-        return true;
-    }
-    let key = format!("{name}@{version}");
-    if failed_installs().lock().map(|f| f.contains(&key)).unwrap_or(false) {
-        return false;
-    }
-    let lock = install_locks().lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
-    let _guard = lock.lock().await;
-    if installed_version(root, name).as_deref() == Some(version) {
-        return true;
-    }
-    crate::term::event(&format!("Installing {key}..."));
-    let started = std::time::Instant::now();
-    let Some(mut cmd) = add_command(root, &[&key], false) else { return false };
-    cmd.current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-    crate::worker_pool::apply_runner_env(&mut cmd, root);
-    let ok = matches!(cmd.output().await, Ok(out) if out.status.success()) && installed_version(root, name).as_deref() == Some(version);
-    if ok {
-        crate::term::success(&format!("Installed {key} in {}", crate::term::format_ms(started.elapsed().as_secs_f64() * 1000.0)));
-        crate::worker_pool::restart(root).await;
-    } else {
-        crate::term::warn(&format!("Could not install {key}"));
-        if let Ok(mut failed) = failed_installs().lock() {
-            failed.insert(key);
-        }
-    }
-    ok
+    ensure_specs(root, vec![format!("{name}@{version}")], false).await
 }
 
-/// Installs build-time packages (e.g. Tailwind) as devDependencies, all in one `bun add -d`.
-/// Attempted at most once per process; returns whether all of them are installed afterwards.
+/// Installs build-time packages (e.g. Tailwind) as devDependencies, all in one `bun add -d`;
+/// returns whether all of them are installed afterwards.
 pub async fn ensure_dev_packages(root: &Path, names: &[&str]) -> bool {
-    let missing: Vec<&str> = names.iter().copied().filter(|n| installed_version(root, n).is_none()).collect();
-    if missing.is_empty() {
-        return true;
-    }
-    let key = missing.join(" ");
-    if failed_installs().lock().map(|f| f.contains(&key)).unwrap_or(false) {
-        return false;
-    }
-    let lock = install_locks().lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
-    let _guard = lock.lock().await;
-    if names.iter().all(|n| installed_version(root, n).is_some()) {
-        return true;
-    }
-
-    crate::term::event(&format!("Installing {}...", missing.join(", ")));
-    let started = std::time::Instant::now();
-    let Some(mut cmd) = add_command(root, &missing, true) else { return false };
-    cmd.current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-    crate::worker_pool::apply_runner_env(&mut cmd, root);
-    let ok = matches!(cmd.output().await, Ok(out) if out.status.success()) && names.iter().all(|n| installed_version(root, n).is_some());
-    if ok {
-        crate::term::success(&format!("Installed {} in {}", missing.join(", "), crate::term::format_ms(started.elapsed().as_secs_f64() * 1000.0)));
-        crate::worker_pool::restart(root).await;
-    } else if let Ok(mut failed) = failed_installs().lock() {
-        failed.insert(key);
-    }
-    ok
+    ensure_specs(root, names.iter().map(|n| n.to_string()).collect(), true).await
 }
 
 /// ETag from the bundle's content, not the package version: when the bundler changes, browsers must
@@ -298,6 +618,33 @@ pub enum DepResult {
     /// Package unavailable locally: redirect the browser here
     Fallback(String),
     Error(String),
+    /// npm has no such package: what the module importing it shows
+    NotFound(crate::swc_compiler::CompileError),
+}
+
+/// `message` with the file and line that import the package `name`
+pub fn not_found_error(root: &Path, name: &str, message: String) -> crate::swc_compiler::CompileError {
+    let importer = crate::module_graph::for_root(root).read().unwrap_or_else(|e| e.into_inner()).importer_of_package(name);
+    let Some(importer) = importer else {
+        return crate::swc_compiler::CompileError { file: name.to_string(), message, line: None, column: None, frame: String::new() };
+    };
+    let root = crate::rpc::canonicalize(&root).unwrap_or_else(|_| root.to_path_buf());
+    let source = std::fs::read_to_string(&importer).unwrap_or_default();
+    let file = crate::swc_compiler::module::relative(&root, &importer);
+    let line = import_line(&source, name);
+    crate::swc_compiler::CompileError {
+        message: format!("{message} ({file}{})", line.map(|n| format!(":{n}")).unwrap_or_default()),
+        file,
+        line,
+        column: line.map(|_| 1),
+        frame: line.map(|n| crate::term::code_frame(&source, n, 1, 2)).unwrap_or_default(),
+    }
+}
+
+/// The line (from 1) of `source` with the import of `spec`
+pub fn import_line(source: &str, spec: &str) -> Option<usize> {
+    let quoted = |line: &str| ['"', '\''].iter().any(|q| line.contains(&format!("{q}{spec}{q}")) || line.contains(&format!("{q}{spec}/")));
+    source.lines().position(quoted).map(|at| at + 1)
 }
 
 /// Bounded in-memory cache of bundled dependencies:
@@ -390,8 +737,22 @@ async fn resolve_with(root: &Path, spec: &str, request: Request, if_none_match: 
         None => ensure_installed(root, &name).await,
     };
     let Some(version) = version else {
+        // npm has no such package: esm.sh neither, and its error names no import
+        if let Some(failure) = failure_of(root, &name).filter(|f| f.not_found) {
+            return DepResult::NotFound(not_found_error(root, &name, failure.message));
+        }
         return DepResult::Fallback(esm_sh_url(spec));
     };
+    // `import "swiper/css"`: a stylesheet without .css in its name, only known once the package is installed
+    if name != spec {
+        let resolved = crate::resolver::oxc::resolvers(root).resolve_from_root(crate::resolver::Layer::Client, spec);
+        if resolved.is_some_and(|r| r.path.extension().is_some_and(|e| e == "css")) {
+            return match crate::css_compiler::stylesheet::css_module_js(root, &format!("node_modules/{spec}")) {
+                Ok(code) => DepResult::Module { etag: content_etag(&code), code: Bytes::from(code) },
+                Err(message) => DepResult::Error(message),
+            };
+        }
+    }
     let node_env = deps_node_env();
     // Production builds (smaller, no dev warnings) are cached apart from development ones
     let cache_version = if node_env == "production" { format!("{version}-prod") } else { version.clone() };
@@ -482,7 +843,14 @@ async fn resolve_with(root: &Path, spec: &str, request: Request, if_none_match: 
     // progress of this session's bundles (`done/total`; prefetches add to the total as they are found)
     let browser = (request == Request::Browser).then(|| BundleGuard::new());
     crate::term::event(&format!("Bundling {spec}@{version} · {}", bundle_progress(false)));
-    let errors = match bundle(root, &input, request).await {
+    let installs_before = installs_started();
+    let mut bundled = bundle(root, &input, request).await;
+    if !out_file.is_file() && (install_running() || installs_started() != installs_before) {
+        // Another package was being installed, which links them all again: this one was away for a moment
+        drop(project_installs(root).running.lock().await);
+        bundled = bundle(root, &input, request).await;
+    }
+    let errors = match bundled {
         Ok(errors) => errors,
         Err(e) => {
             if request == Request::Browser {
@@ -707,6 +1075,56 @@ mod tests {
     }
 
     #[test]
+    fn install_output_names_the_packages_npm_refused() {
+        let output = plain_output("\u{1b}[?25l\r  \u{1b}[38;2;56;189;248m⠋\u{1b}[0m Adding x... (0.1s)\u{1b}[K\r✖ bun add --lockfile-only x failed:\nerror: GET https://registry.npmjs.org/@zzq%2fnope - 404\n\nerror: GET https://registry.npmjs.org/no-such-thing - 404  0.15s\nerror: No version matching \"^99.0.0\" found for specifier \"clsx\" (but package exists)");
+        assert!(!output.contains('⠋') && !output.contains('\u{1b}'), "{output}");
+        assert_eq!(
+            install_problems(&output),
+            vec![
+                InstallProblem::NotFound("@zzq/nope".into()),
+                InstallProblem::NotFound("no-such-thing".into()),
+                InstallProblem::NoVersion("clsx".into(), "^99.0.0".into()),
+            ]
+        );
+        assert!(install_problems("error: ConnectionRefused downloading package manifest clsx").is_empty());
+    }
+
+    #[test]
+    fn a_declared_package_is_installed_not_added() {
+        let manifest = serde_json::json!({ "dependencies": { "react": "19.3.0", "clsx": "^2.1.0" } });
+        assert!(declared(&manifest, "react") && declared(&manifest, "clsx") && declared(&manifest, "react@19.3.0"));
+        assert!(!declared(&manifest, "react@19.3.1") && !declared(&manifest, "react-dom"));
+        assert_eq!(split_version("@scope/pkg@1.2.3"), ("@scope/pkg", Some("1.2.3")));
+        assert_eq!(split_version("@scope/pkg"), ("@scope/pkg", None));
+    }
+
+    #[test]
+    fn an_edit_made_during_an_install_is_not_taken_for_its_own() {
+        let deps = |list: &[(&str, &str)]| serde_json::json!({ "dependencies": list.iter().map(|(k, v)| (k.to_string(), (*v).into())).collect::<serde_json::Map<_, _>>() });
+        let (known, clsx) = (deps(&[("react", "19.3.0")]), [("clsx".to_string(), "2.1.0".to_string())]);
+        let added = deps(&[("clsx", "^2.1.0"), ("react", "19.3.0")]);
+        // The install wrote the entry, the first of the file too, or found it there
+        assert!(only_added(&known, &known, &added, &clsx));
+        assert!(only_added(&serde_json::json!({}), &serde_json::json!({}), &deps(&[("clsx", "^2.1.0")]), &clsx));
+        assert!(only_added(&known, &added, &added, &clsx));
+        // Another package, another version of one, or of the package being installed
+        assert!(!only_added(&known, &known, &deps(&[("clsx", "^2.1.0"), ("daisyui", "5"), ("react", "19.3.0")]), &clsx));
+        assert!(!only_added(&known, &known, &deps(&[("clsx", "^2.1.0"), ("react", "19.2.0")]), &clsx));
+        assert!(!only_added(&known, &added, &deps(&[("clsx", "2.0.0"), ("react", "19.3.0")]), &clsx));
+        assert!(!only_added(&known, &known, &deps(&[("clsx", "2.0.0"), ("react", "19.3.0")]), &clsx));
+        // It failed: a correction of its version is still to install
+        assert!(!only_added(&known, &added, &added, &[]));
+    }
+
+    #[test]
+    fn import_line_finds_the_statement() {
+        let source = "\"use client\";\nimport { x } from './khong-co';\nimport y from \"pkg/sub\";\n";
+        assert_eq!(import_line(source, "./khong-co"), Some(2));
+        assert_eq!(import_line(source, "pkg"), Some(3));
+        assert_eq!(import_line(source, "other"), None);
+    }
+
+    #[test]
     fn splits_scoped_and_plain_specifiers() {
         assert_eq!(split_specifier("react"), ("react".into(), "".into()));
         assert_eq!(split_specifier("react-dom/client"), ("react-dom".into(), "client".into()));
@@ -740,10 +1158,10 @@ mod tests {
     #[test]
     fn cache_path_is_versioned_per_subpath() {
         let root = Path::new("/p");
-        assert_eq!(cache_path(root, "react", "19.1.0"), Path::new("/p/.nata/deps/v11/react@19.1.0/index.js"));
+        assert_eq!(cache_path(root, "react", "19.1.0"), Path::new("/p/.nata/deps/v12/react@19.1.0/index.js"));
         assert_eq!(
             cache_path(root, "@hookform/resolvers/zod", "3.9.0"),
-            Path::new("/p/.nata/deps/v11/@hookform__resolvers@3.9.0/zod.js")
+            Path::new("/p/.nata/deps/v12/@hookform__resolvers@3.9.0/zod.js")
         );
     }
 }

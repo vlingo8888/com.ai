@@ -430,12 +430,54 @@ fn test_trans_054_server_action_aliased_import() {
     let code = r#"import { login as loginFn } from "@/modules/auth/application/login";"#;
     let transformed = ImportResolver::transform_source(code, "features/auth/application/useAuth.ts");
     assert!(transformed.contains("export const loginFn = new Proxy"));
-    assert!(transformed.contains(r#"action: "login""#));
+    assert!(transformed.contains(r#"__nataCall("login", args)"#));
     assert!(transformed.contains(r#"module: "modules/auth/application/login""#));
 
     // Verify it compiles with SWC
     let swc_res = crate::swc_compiler::SwcCompiler::compile(&transformed, "useAuth.ts");
     assert!(swc_res.is_ok(), "SWC failed to compile transformed code: {:?}", swc_res.err());
+}
+
+/// Files in the arguments of a server call: one object holding them arrives like in a published app
+/// (`fileForm` of the static publisher), anything else keeps its types
+#[test]
+fn test_trans_054b_server_action_with_files() {
+    let bun = crate::rpc::find_bun_bin();
+    if std::process::Command::new(&bun).arg("--version").output().is_err() {
+        return;
+    }
+    let transformed = ImportResolver::transform_source(r#"import { save } from "@/modules/products";"#, "app/page.tsx");
+    let script = format!(
+        r#"{transformed}
+globalThis.fetch = async (url, {{ body }}) => {{
+  const parts = body instanceof FormData ? [...body.entries()].slice(1).map(([, f]) => f.name) : [];
+  console.log(body instanceof FormData ? body.get("__nata") : JSON.stringify(JSON.parse(body).args), parts.join());
+  return Response.json(null);
+}};
+const [a, b] = [new File(["a"], "a.png"), new File(["b"], "b.png")];
+await save({{ price: 5, active: false, tags: ["a"], note: null, text: "x\ny", photos: [a] }});
+await save({{ photos: [a, null, b, "http://x/c.png"], cover: new Blob(["c"]) }});
+await save({{ price: 5 }}, a);
+await save({{ item: {{ price: 5, photo: a }} }});
+await save([a]);
+await save({{ price: 5, photos: [] }});
+"#
+    );
+    let out = std::process::Command::new(&bun).arg("-e").arg(&script).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            r#"[{"price":"5","active":"false","tags":"[\"a\"]","text":"x\r\ny","photos":{"__nataPart":0,"blob":false}}] a.png"#,
+            r#"[{"photos":[{"__nataPart":0,"blob":false},{"__nataPart":1,"blob":false},"http://x/c.png"],"cover":{"__nataPart":2,"blob":false}}] a.png,b.png,file"#,
+            r#"[{"price":5},{"__nataPart":0,"blob":false}] a.png"#,
+            r#"[{"item":{"price":5,"photo":{"__nataPart":0,"blob":false}}}] a.png"#,
+            r#"[[{"__nataPart":0,"blob":false}]] a.png"#,
+            r#"[{"price":5,"photos":[]}] "#,
+        ],
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

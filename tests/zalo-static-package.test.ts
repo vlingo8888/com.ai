@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { writeZaloPackage, zaloBootstrap, zaloRuntimePatch } from "../src/zalominiapp/static-package";
@@ -38,6 +38,31 @@ describe("Zalo Mini App static package", () => {
       expect(boot).toContain('window.__STATIC__ = {"viewId":42,"apiBase":"https://api.example/api/client","router":{"mode":"memory","path":"/"}}');
       expect(boot).toContain('import(assets + "entry-ABC.js")');
       expect(existsSync(join(out, "index.html"))).toBe(true);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("packs the public/ files the app names, with paths that work inside Zalo", () => {
+    const project = mkdtempSync(join(tmpdir(), "zalo-pkg-src-"));
+    const out = mkdtempSync(join(tmpdir(), "zalo-pkg-out-"));
+    try {
+      mkdirSync(join(project, "public/img"), { recursive: true });
+      for (const name of ["logo.png", "bg.jpg", "unused.png", "img/1.png"]) writeFileSync(join(project, "public", name), name);
+      const js = 'a("/logo.png");b("/logo.png?x");c("https://x/logo.png");d("/other");e(`/img/${id}.png`);f("url(/logo.png)");g("bg-[url(/logo.png)]")';
+      const result = writeZaloPackage(
+        project,
+        out,
+        { entry: "e.js", css: '.a{background:url(/bg.jpg)}.b{background:url("/none.jpg")}', files: [{ path: "e.js", text: js }] },
+        { viewId: 1, apiBase: "" }
+      );
+      expect(readFileSync(join(out, "assets/e.js"), "utf-8")).toBe(js.replace('"/logo.png")', '"./logo.png")').replace('"url(/', '"url(./'));
+      expect(readFileSync(join(out, "assets/app.css"), "utf-8")).toBe('.a{background:url(./bg.jpg)}.b{background:url("/none.jpg")}');
+      expect(readFileSync(join(out, "assets/logo.png"), "utf-8")).toBe("logo.png");
+      expect(existsSync(join(out, "assets/unused.png"))).toBe(false);
+      expect(result.warnings.length).toBe(1);
+      expect(result.warnings[0]).toContain("public/img/");
     } finally {
       rmSync(project, { recursive: true, force: true });
       rmSync(out, { recursive: true, force: true });

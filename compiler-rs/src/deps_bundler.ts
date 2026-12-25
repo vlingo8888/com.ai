@@ -45,9 +45,7 @@ export function isFilePath(spec: string): boolean {
 
 const importerSources = new Map<string, string>();
 
-/** Whether `importer` loads `specifier` with a CommonJS `require("specifier")` call */
-function requiresSpecifier(importer: string, specifier: string): boolean {
-  if (!importer) return false;
+function importerSource(importer: string): string {
   let source = importerSources.get(importer);
   if (source === undefined) {
     try {
@@ -57,7 +55,53 @@ function requiresSpecifier(importer: string, specifier: string): boolean {
     }
     importerSources.set(importer, source);
   }
+  return source;
+}
+
+/** Whether `importer` loads `specifier` with a CommonJS `require("specifier")` call */
+function requiresSpecifier(importer: string, specifier: string): boolean {
+  if (!importer) return false;
+  const source = importerSource(importer);
   return source.includes(`require("${specifier}")`) || source.includes(`require('${specifier}')`);
+}
+
+const STAR_REEXPORT = /export\s*\*\s*from\s*(["'])([^"']+)\1/g;
+
+/** Whether `importer` has `export * from "specifier"` (not `export * as name from`) */
+function reexportsAll(importer: string, specifier: string): boolean {
+  if (!importer) return false;
+  for (const m of importerSource(importer).matchAll(STAR_REEXPORT)) if (m[2] === specifier) return true;
+  return false;
+}
+
+/**
+ * The names an ES module exports, following its relative `export * from` (which leave out `default`).
+ * Null when a star re-export cannot be followed (a bare package): its names are unknown.
+ */
+function esmExportNames(file: string, seen = new Set<string>()): Set<string> | null {
+  const names = new Set<string>();
+  if (seen.has(file)) return names;
+  seen.add(file);
+  let source: string;
+  try {
+    source = readFileSync(file, "utf-8");
+  } catch {
+    return null;
+  }
+  for (const name of new Bun.Transpiler({ loader: "jsx" }).scan(source).exports) names.add(name);
+  for (const m of source.matchAll(STAR_REEXPORT)) {
+    if (!m[2].startsWith(".")) return null;
+    let target: string;
+    try {
+      target = realpathSync(Bun.resolveSync(m[2], dirname(file)));
+    } catch {
+      return null;
+    }
+    const inner = esmExportNames(target, seen);
+    if (inner === null) return null;
+    for (const name of inner) if (name !== "default") names.add(name);
+  }
+  return names;
 }
 
 /** Points every bare specifier left external by Bun.build at the dev server's dependency endpoint */
@@ -772,6 +816,12 @@ async function buildWithBun(b: BuildInput): Promise<string> {
               siblings.get(file) ??
               (perFile && file.startsWith(perFile.dir + sep) ? perFile.name + "/" + relative(perFile.dir, file).split(sep).join("/") : undefined);
             if (!sibling || sibling === spec || file === entryFile) return undefined;
+            // Bun drops `export * from` an external inside a bundled file: it re-exports a namespace
+            // variable it never imports (`ReferenceError: Can't find variable: Wr`). Such a re-export
+            // goes through a module that names each export (handled correctly) instead
+            if (reexportsAll(args.importer, args.path) && realpathSync(args.importer) !== entryFile) {
+              return { path: JSON.stringify([sibling, file]), namespace: "nata-sibling" };
+            }
             const taken = siblingImports.get(args.path);
             if (taken !== undefined && taken !== sibling) return { path: JSON.stringify([sibling, file]), namespace: "nata-sibling" };
             siblingImports.set(args.path, sibling);
@@ -780,11 +830,16 @@ async function buildWithBun(b: BuildInput): Promise<string> {
           build.onLoad({ filter: /.*/, namespace: "nata-sibling" }, (args) => {
             const [sibling, file] = JSON.parse(args.path);
             const url = JSON.stringify("/_nata/deps/" + sibling);
-            const { exports } = new Bun.Transpiler({ loader: "jsx" }).scan(readFileSync(file, "utf-8"));
-            return {
-              contents: `export * from ${url};\n` + (exports.includes("default") ? `export { default } from ${url};\n` : ""),
-              loader: "js",
-            };
+            // Named one by one: Bun loses `export * from` an external in any file but the entry
+            const names = esmExportNames(file);
+            if (names === null) {
+              const { exports } = new Bun.Transpiler({ loader: "jsx" }).scan(readFileSync(file, "utf-8"));
+              return {
+                contents: `export * from ${url};\n` + (exports.includes("default") ? `export { default } from ${url};\n` : ""),
+                loader: "js",
+              };
+            }
+            return { contents: names.size ? `export { ${[...names].join(", ")} } from ${url};\n` : `import ${url};\n`, loader: "js" };
           });
           build.onResolve({ filter: /^[^./]/ }, (args) => {
             if (args.path.startsWith("node:") || isFilePath(args.path)) return undefined;

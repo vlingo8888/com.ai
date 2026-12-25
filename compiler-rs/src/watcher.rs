@@ -1,7 +1,7 @@
 use crate::platform::notify::{self, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -126,6 +126,11 @@ impl ProjectWatcher {
             // When the current batch of changes started, for the ` ✓ Compiled … in Xms` line
             let mut first_change: Option<Instant> = None;
             let mut recent_batches: std::collections::VecDeque<(Instant, Vec<PathBuf>)> = std::collections::VecDeque::new();
+            // Folders whose files were listed when they appeared, and when they were created
+            let mut folders: HashMap<PathBuf, Option<SystemTime>> = HashMap::new();
+            let mut config_hash = None;
+            Self::content_changed(&canon_root.join("tsconfig.json"), &mut config_hash);
+            crate::deps::watch_manifest(&canon_root);
 
             loop {
                 let event = if pending_files.is_empty() {
@@ -153,6 +158,13 @@ impl ProjectWatcher {
                             Self::watch_folder(&mut watcher, path);
                         }
                     }
+                    if Self::brings_folder(&event.kind) {
+                        for file in event.paths.iter().flat_map(|p| Self::files_in_new_folder(p, &canon_root, &mut folders)) {
+                            pending_files.insert(file);
+                            first_change.get_or_insert_with(Instant::now);
+                            last_event_time = Instant::now();
+                        }
+                    }
                     if Self::is_relevant_event(&event) {
                         for path in event.paths {
                             if !Self::should_ignore_path(&path, &canon_root) {
@@ -171,7 +183,21 @@ impl ProjectWatcher {
                         .unwrap_or_default()
                         .as_millis();
 
-                    let files_to_notify: Vec<PathBuf> = pending_files.drain().collect();
+                    let mut files_to_notify: Vec<PathBuf> = pending_files.drain().collect();
+                    // Installs write package.json too: compared with what they left, in the background
+                    let manifest = canon_root.join("package.json");
+                    if files_to_notify.contains(&manifest) {
+                        files_to_notify.retain(|p| *p != manifest);
+                        Self::manifest_changed(&canon_root, &hmr_tx);
+                    }
+                    let config = canon_root.join("tsconfig.json");
+                    if files_to_notify.contains(&config) && !Self::content_changed(&config, &mut config_hash) {
+                        files_to_notify.retain(|p| *p != config);
+                    }
+                    if files_to_notify.is_empty() {
+                        first_change = None;
+                        continue;
+                    }
                     recent_batches.push_back((Instant::now(), files_to_notify.clone()));
                     // New class names, CSS edits: the next stylesheet request rescans (changed files only)
                     crate::css_compiler::tailwind_native::invalidate(&canon_root, &files_to_notify);
@@ -181,9 +207,13 @@ impl ProjectWatcher {
                     // engine, so a changed file just gets a new version (its importers too) and the next
                     // request imports it fresh. The worker restarts only for environment/config changes,
                     // or to drop accumulated old module versions.
+                    // Before the changes are applied: these modules are resolved again
+                    let page_waits = Self::browser_waits_for_files(&canon_root, &files_to_notify);
                     if Self::apply_server_changes(&canon_root, &files_to_notify) {
                         crate::worker_pool::restart(&canon_root).await;
                     }
+                    // Code that never ends blocks every page: the edit that fixes it must reach the worker
+                    crate::worker_pool::replace_if_stuck(&canon_root);
                     if files_to_notify.iter().any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("next.config."))) {
                         crate::next_config::load(&canon_root).await;
                     }
@@ -202,14 +232,15 @@ impl ProjectWatcher {
 
                     // A big batch (plugin install, git checkout, codegen): one reload of the page instead of one
                     // message per file, which made the browser refetch or reload dozens of times concurrently
-                    if files_to_notify.len() > Self::BULK_FILES {
+                    if files_to_notify.len() > Self::BULK_FILES || page_waits {
                         let msg = HmrMessage { event_type: "full_reload".to_string(), file: String::new(), timestamp: now_ms, module: None };
                         if let Ok(json_str) = serde_json::to_string(&msg) {
                             let _ = hmr_tx.send(json_str);
                         }
                         crate::term::success(&format!(
-                            "Reloaded after {} file changes in {}",
+                            "Reloaded after {} file change{} in {}",
                             files_to_notify.len(),
+                            if files_to_notify.len() == 1 { "" } else { "s" },
                             crate::term::format_ms(changed_at.elapsed().as_secs_f64() * 1000.0)
                         ));
                         continue;
@@ -273,11 +304,70 @@ impl ProjectWatcher {
             || (recent.len() >= Self::BURST_BATCHES && pending.iter().any(|p| !recent.iter().any(|(_, files)| files.contains(p))))
     }
 
+    /// package.json was written: when it was not by an install of the engine itself, installs what it
+    /// declares, then starts over with a new worker and reloads the page
+    fn manifest_changed(root: &Path, hmr_tx: &broadcast::Sender<String>) {
+        let (root, hmr_tx) = (root.to_path_buf(), hmr_tx.clone());
+        // Not in the watcher's loop: an install can take a while, and edits go on
+        tokio::spawn(async move {
+            if !crate::deps::manifest_changed(&root).await {
+                return;
+            }
+            Self::apply_server_changes(&root, &[root.join("package.json")]);
+            crate::rsc::recheck_flight_runtime();
+            crate::worker_pool::restart(&root).await;
+            let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+            let msg = HmrMessage { event_type: "full_reload".to_string(), file: String::new(), timestamp, module: None };
+            if let Ok(json) = serde_json::to_string(&msg) {
+                let _ = hmr_tx.send(json);
+            }
+        });
+    }
+
+    /// Whether the content of `file` differs from the last call's (`hash`)
+    fn content_changed(file: &Path, hash: &mut Option<blake3::Hash>) -> bool {
+        let now = std::fs::read(file).ok().map(|bytes| blake3::hash(&bytes));
+        std::mem::replace(hash, now) != now
+    }
+
+    /// Whether a browser module imports a file that was missing until now: the browser remembers that it
+    /// failed for the life of the document, only a new page loads it
+    fn browser_waits_for_files(root: &Path, files: &[PathBuf]) -> bool {
+        if !crate::module_graph::rsc_enabled() || !files.iter().any(|p| p.exists()) {
+            return false;
+        }
+        let graph = crate::module_graph::for_root(root);
+        let graph = graph.read().unwrap_or_else(|e| e.into_inner());
+        let mut waiting = graph.waiting_for_files();
+        waiting.retain(|(_, layer)| *layer == crate::resolver::Layer::Client);
+        if waiting.is_empty() {
+            return false;
+        }
+        let resolvers = crate::resolver::oxc::LayerResolvers::fresh(root);
+        waiting.iter().any(|(file, layer)| {
+            graph.node(file, *layer).is_some_and(|n| n.missing_files.iter().any(|(spec, _)| resolvers.resolve(*layer, file, spec).is_some()))
+        })
+    }
+
     /// Updates the module graph for changed files; returns whether the worker must restart
     pub fn apply_server_changes(root: &Path, files: &[PathBuf]) -> bool {
         let rsc = crate::module_graph::rsc_enabled();
         let graph = crate::module_graph::for_root(root);
         let mut restart = false;
+        // Files created or deleted: failed lookups are remembered by the resolver, and a module that
+        // imports a file missing until now by the worker. A new version of it is loaded and resolved again
+        let known = |path: &PathBuf| graph.read().unwrap_or_else(|e| e.into_inner()).contains(path);
+        if rsc && files.iter().any(|path| !path.exists() || !known(path)) {
+            crate::resolver::oxc::invalidate(root);
+            crate::server::invalidate_client_bundles();
+        }
+        if rsc && files.iter().any(|path| path.exists()) {
+            let mut graph = graph.write().unwrap_or_else(|e| e.into_inner());
+            let waiting: HashSet<PathBuf> = graph.waiting_for_files().into_iter().map(|(file, _)| file).collect();
+            for file in waiting {
+                graph.invalidate(&file);
+            }
+        }
         for path in files {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
@@ -305,6 +395,9 @@ impl ProjectWatcher {
             let mut graph = graph.write().unwrap_or_else(|e| e.into_inner());
             if !graph.contains(&file) {
                 continue;
+            }
+            if !file.exists() {
+                graph.forget_content(&file);
             }
             // Saved without changes (or touched): nothing to reload
             let hash = std::fs::read(&file).map(|b| *blake3::hash(&b).as_bytes()).ok();
@@ -360,6 +453,39 @@ impl ProjectWatcher {
         })
     }
 
+    /// Whether an event may announce a folder that comes with files: created, or moved into the project
+    fn brings_folder(kind: &EventKind) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if matches!(kind, EventKind::Modify(notify::event::ModifyKind::Name(_))) {
+            return true;
+        }
+        matches!(kind, EventKind::Create(_))
+    }
+
+    /// The files of a folder that has just appeared: those written before it was watched, or moved with it,
+    /// have no event of their own (`features/shop/list.tsx` created together with `features/`)
+    fn files_in_new_folder(folder: &Path, root: &Path, seen: &mut HashMap<PathBuf, Option<SystemTime>>) -> Vec<PathBuf> {
+        const MAX_ENTRIES: usize = 5000;
+        let Ok(meta) = std::fs::metadata(folder) else { return Vec::new() };
+        let first = folder.strip_prefix(root).ok().and_then(|rel| rel.iter().next()).and_then(|n| n.to_str()).unwrap_or("");
+        if !meta.is_dir() || first.is_empty() || Self::UNWATCHED.contains(&first) {
+            return Vec::new();
+        }
+        // macOS repeats the creation of a folder with later events
+        let created = meta.created().ok();
+        if seen.insert(folder.to_path_buf(), created) == Some(created) {
+            return Vec::new();
+        }
+        walkdir::WalkDir::new(folder)
+            .into_iter()
+            .filter_entry(|e| !matches!(e.file_name().to_str(), Some("node_modules" | ".git")))
+            .take(MAX_ENTRIES)
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file() && !Self::should_ignore_path(e.path(), root))
+            .map(|e| e.into_path())
+            .collect()
+    }
+
     /// Checks if a notify Event is relevant (creation, modification, deletion)
     pub fn is_relevant_event(event: &Event) -> bool {
         match event.kind {
@@ -410,8 +536,12 @@ impl ProjectWatcher {
             }
         }
 
-        // 3. Ignore root config files and package lockfiles to avoid HMR loops
+        // 3. Ignore package lockfiles, and the config files of other folders, to avoid HMR loops. The
+        // project's own are compared with what installs left in them (see `start`)
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches!(file_name, "tsconfig.json" | "package.json") && path.parent() == Some(root) {
+            return false;
+        }
         if file_name == "tsconfig.json"
             || file_name == "package.json"
             || file_name == "package-lock.json"
@@ -572,6 +702,58 @@ mod tests {
         assert_eq!(graph.read().unwrap().version(&file, crate::resolver::Layer::Rsc), 1);
         // Config changes still restart the worker
         assert!(ProjectWatcher::apply_server_changes(&root, &[root.join("package.json")]));
+    }
+
+    #[test]
+    fn test_a_file_created_after_its_importer_is_found() {
+        use crate::resolver::Layer;
+        let page = "import { Hero } from \"@/components/hero\";\nexport default function Page() { return <Hero />; }";
+        let root = project("late", &[("app/page.tsx", page), ("package.json", "{}")]);
+        let (file, hero) = (root.join("app/page.tsx"), root.join("components/hero.tsx"));
+        let compile = || crate::module_graph::compile(&root, &file, Layer::Rsc, page).unwrap();
+        let version = || crate::module_graph::for_root(&root).read().unwrap().version(&file, Layer::Rsc);
+        let missing = compile();
+        let error = missing.missing_file_error("app/page.tsx", page).unwrap();
+        assert_eq!(error.message, "Không tìm thấy \"@/components/hero\" (app/page.tsx:1)");
+
+        std::fs::create_dir_all(hero.parent().unwrap()).unwrap();
+        std::fs::write(&hero, "export function Hero() { return null; }").unwrap();
+        // The page gets a new version, without restarting the worker
+        assert!(!ProjectWatcher::apply_server_changes(&root, &[hero.clone()]));
+        assert_eq!(version(), 1);
+        let found = compile();
+        assert!(found.missing_files.is_empty() && found.imports.contains(&hero), "{:?}", found.imports);
+
+        // Deleted: resolved again although the page is cached; and back with the same content
+        crate::module_graph::compile(&root, &hero, Layer::Rsc, "export function Hero() { return null; }").unwrap();
+        std::fs::remove_file(&hero).unwrap();
+        ProjectWatcher::apply_server_changes(&root, &[hero.clone()]);
+        assert_eq!(compile().missing_files, vec![("@/components/hero".to_string(), true)]);
+        let before = version();
+        std::fs::write(&hero, "export function Hero() { return null; }").unwrap();
+        ProjectWatcher::apply_server_changes(&root, &[hero.clone()]);
+        assert!(version() > before);
+        assert!(compile().missing_files.is_empty());
+    }
+
+    #[test]
+    fn test_a_new_folder_brings_its_files_once() {
+        let root = project("folder", &[("features/shop/ui/list.tsx", "x"), ("features/node_modules/x/index.js", "x"), ("dist/a.js", "x")]);
+        let mut seen = HashMap::new();
+        let folder = root.join("features");
+        assert_eq!(ProjectWatcher::files_in_new_folder(&folder, &root, &mut seen), vec![root.join("features/shop/ui/list.tsx")]);
+        assert!(ProjectWatcher::files_in_new_folder(&folder, &root, &mut seen).is_empty());
+        assert!(ProjectWatcher::files_in_new_folder(&root.join("dist"), &root, &mut seen).is_empty());
+        assert!(ProjectWatcher::files_in_new_folder(&root.join("features/shop/ui/list.tsx"), &root, &mut seen).is_empty());
+    }
+
+    #[test]
+    fn test_only_the_project_s_own_config_files_are_watched() {
+        let root = Path::new("/workspace");
+        assert!(!ProjectWatcher::should_ignore_path(Path::new("/workspace/package.json"), root));
+        assert!(!ProjectWatcher::should_ignore_path(Path::new("/workspace/tsconfig.json"), root));
+        assert!(ProjectWatcher::should_ignore_path(Path::new("/workspace/tools/package.json"), root));
+        assert!(ProjectWatcher::should_ignore_path(Path::new("/workspace/package-lock.json"), root));
     }
 
     #[test]

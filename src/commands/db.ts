@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { logger, colors } from "../core/logger";
 import { loadPGliteClass } from "../core/pglite";
+import { SCHEMA_SQL_RUNTIME } from "../core/schema-sql";
 
 export interface ColumnMeta {
   name: string;
@@ -391,23 +392,76 @@ export function formatSqlType(dataType: string, udtName: string): string {
  * Adds what information_schema does not tell in full: constraints (composite keys, UNIQUE, CHECK, ON DELETE…),
  * unique indexes and enum types. Without them schema.sql accepts data that the real database rejects.
  */
+/**
+ * Tables outside `public` (a tool's own schema, e.g. "diem_danh.checkins") are pulled too, named "schema.table".
+ * The cloud engine reports some catalog rows as table "schema.table" in schema "public": a name with a dot is
+ * kept as it is.
+ */
+export function qualifiedName(schema: string | null | undefined, name: string): string {
+  if (!name || name.includes(".")) return name;
+  return !schema || schema === "public" ? name : `${schema}.${name}`;
+}
+
+/** Schemas the database keeps for itself, never pulled */
+export function systemSchema(schema: string | null | undefined): boolean {
+  return !!schema && (schema === "information_schema" || schema.startsWith("pg_"));
+}
+
+/**
+ * The cloud engine stores "schema.table" under an internal name `__q<hex of "schema.table">__`, which shows in
+ * defaults (`nextval('__q…__id_seq')`), constraint names and REFERENCES (`__q…_(id)`). Writes the real name back.
+ */
+export function engineNames(text: string): string {
+  return text.replace(/__q([0-9a-f]+)_(_?)/g, (whole, hex: string, more: string) => {
+    const name = Buffer.from(hex, "hex").toString("utf8");
+    return /^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name + (more ? "_" : "") : whole;
+  });
+}
+
+/** Rows of a catalog query: drops system schemas, names tables "schema.table" outside public */
+function userRows<T extends Record<string, any>>(rows: T[], schemaKey = "table_schema", nameKey = "table_name"): T[] {
+  return rows
+    .filter((r) => !systemSchema(r[schemaKey]))
+    .map((r) => {
+      const out: Record<string, any> = {};
+      for (const [k, v] of Object.entries(r)) out[k] = typeof v === "string" && v.includes("__q") ? engineNames(v) : v;
+      out[nameKey] = qualifiedName(r[schemaKey], out[nameKey]);
+      return out as T;
+    });
+}
+
+/**
+ * "name", or schema.table for a table outside public. Plain lowercase names stay unquoted: that is how
+ * pg_get_constraintdef writes them in REFERENCES, and the cloud engine only matches the two when they are
+ * written the same way.
+ */
+export function quoteRelation(name: string): string {
+  if (!name.includes(".")) return `"${name.replace(/"/g, '""')}"`;
+  const parts = name.split(".");
+  return parts.every((p) => /^[a-z_][a-z0-9_]*$/.test(p)) ? name : parts.map((part) => `"${part.replace(/"/g, '""')}"`).join(".");
+}
+
+/** Constraint names the cloud engine makes up for tables outside public ("schema.table_pkey"): left out, PostgreSQL names them again */
+const engineName = (name: string) => name.includes(".") || /^__q[0-9a-f]+__/.test(name);
+
 async function addConstraints(schema: DatabaseSchema, query: (text: string) => Promise<any[]>): Promise<void> {
   try {
     const constraints = await query(`
-      SELECT con.conname, con.contype, rel.relname AS table_name, ref.relname AS ref_table,
-        pg_get_constraintdef(con.oid) AS definition
+      SELECT con.conname, con.contype, n.nspname AS table_schema, rel.relname AS table_name,
+        rn.nspname AS ref_schema, ref.relname AS ref_table, pg_get_constraintdef(con.oid) AS definition
       FROM pg_constraint con
       JOIN pg_class rel ON rel.oid = con.conrelid
       JOIN pg_namespace n ON n.oid = rel.relnamespace
       LEFT JOIN pg_class ref ON ref.oid = con.confrelid
-      WHERE n.nspname = 'public' AND con.contype IN ('p', 'u', 'c', 'f')
+      LEFT JOIN pg_namespace rn ON rn.oid = ref.relnamespace
+      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND con.contype IN ('p', 'u', 'c', 'f')
       ORDER BY rel.relname, con.conname
-    `);
+    `).then((rows) => userRows(rows).map((r) => ({ ...r, ref_table: r.ref_table ? qualifiedName(r.ref_schema, r.ref_table) : r.ref_table })));
     const indexes = await query(`
-      SELECT tablename, indexname, indexdef FROM pg_indexes
-      WHERE schemaname = 'public' AND indexdef LIKE 'CREATE UNIQUE INDEX%'
+      SELECT schemaname, tablename, indexname, indexdef FROM pg_indexes
+      WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND indexdef LIKE 'CREATE UNIQUE INDEX%'
       ORDER BY tablename, indexname
-    `);
+    `).then((rows) => userRows(rows, "schemaname", "tablename"));
     const enumRows = await query(`
       SELECT t.typname, e.enumlabel FROM pg_type t
       JOIN pg_enum e ON e.enumtypid = t.oid
@@ -424,7 +478,7 @@ async function addConstraints(schema: DatabaseSchema, query: (text: string) => P
       // A catalog without the primary key information_schema reports cannot be trusted: keep the column flags
       if (table.columns.some((c) => c.isPrimaryKey) && !own.some((c) => String(c.contype) === "p")) continue;
       table.constraints = own.map((c) => ({
-        name: c.conname,
+        name: engineName(String(c.conname)) ? "" : c.conname,
         type: String(c.contype) as ConstraintMeta["type"],
         definition: String(c.definition).replace(/\s+NOT VALID$/i, ""),
         ...(c.ref_table ? { foreignTable: c.ref_table } : {}),
@@ -451,21 +505,22 @@ export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema>
     let tableRows: { table_name: string; comment?: string | null }[] = [];
     try {
       tableRows = await sql`
-        SELECT table_name, comment 
+        SELECT table_schema, table_name, comment 
         FROM information_schema.tables 
-        WHERE table_schema = 'public' 
+        WHERE table_schema NOT IN ('pg_catalog', 'information_schema') 
           AND table_type = 'BASE TABLE'
         ORDER BY table_name;
       `;
     } catch {
       tableRows = await sql`
-        SELECT table_name 
+        SELECT table_schema, table_name 
         FROM information_schema.tables 
-        WHERE table_schema = 'public' 
+        WHERE table_schema NOT IN ('pg_catalog', 'information_schema') 
           AND table_type = 'BASE TABLE'
         ORDER BY table_name;
       `;
     }
+    tableRows = userRows(tableRows);
 
     // 2. Fetch columns (querying comment column from information_schema if available)
     let columnRows: {
@@ -480,6 +535,7 @@ export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema>
     try {
       columnRows = await sql`
         SELECT 
+          table_schema,
           table_name,
           column_name,
           data_type,
@@ -488,12 +544,13 @@ export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema>
           column_default,
           comment
         FROM information_schema.columns 
-        WHERE table_schema = 'public' 
+        WHERE table_schema NOT IN ('pg_catalog', 'information_schema') 
         ORDER BY table_name, ordinal_position;
       `;
     } catch {
       columnRows = await sql`
         SELECT 
+          table_schema,
           table_name,
           column_name,
           data_type,
@@ -501,14 +558,16 @@ export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema>
           is_nullable,
           column_default
         FROM information_schema.columns 
-        WHERE table_schema = 'public' 
+        WHERE table_schema NOT IN ('pg_catalog', 'information_schema') 
         ORDER BY table_name, ordinal_position;
       `;
     }
+    columnRows = userRows(columnRows);
 
     // 3. Fetch primary keys
-    const pkRows = await sql`
+    const pkRows = userRows(await sql`
       SELECT
+        tc.table_schema,
         tc.table_name, 
         kcu.column_name
       FROM information_schema.table_constraints tc
@@ -516,14 +575,16 @@ export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema>
         ON tc.constraint_name = kcu.constraint_name
         AND tc.table_schema = kcu.table_schema
       WHERE tc.constraint_type = 'PRIMARY KEY'
-        AND tc.table_schema = 'public';
-    `;
+        AND tc.table_schema NOT IN ('pg_catalog', 'information_schema');
+    `);
 
     // 4. Fetch foreign keys
-    const fkRows = await sql`
+    const fkRows = userRows(await sql`
       SELECT
+        kcu.table_schema,
         kcu.table_name,
         kcu.column_name,
+        ccu.table_schema AS foreign_table_schema,
         ccu.table_name AS foreign_table_name,
         ccu.column_name AS foreign_column_name
       FROM information_schema.table_constraints AS tc
@@ -534,8 +595,8 @@ export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema>
         ON ccu.constraint_name = tc.constraint_name
         AND ccu.table_schema = tc.table_schema
       WHERE tc.constraint_type = 'FOREIGN KEY'
-        AND tc.table_schema = 'public';
-    `;
+        AND tc.table_schema NOT IN ('pg_catalog', 'information_schema');
+    `).map((r: any) => ({ ...r, foreign_table_name: qualifiedName(r.foreign_table_schema, r.foreign_table_name) }));
 
     // 5. Fetch Table Comments from information_schema and pg_catalog
     let tableCommentsMap = new Map<string, string>();
@@ -545,16 +606,17 @@ export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema>
       }
     }
     try {
-      const tableCommentRows = await sql`
+      const tableCommentRows = userRows(await sql`
         SELECT 
+          n.nspname AS table_schema,
           c.relname AS table_name,
           COALESCE(d.description, pg_catalog.obj_description(c.oid, 'pg_class')) AS table_comment
         FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         LEFT JOIN pg_catalog.pg_description d ON d.objoid = c.oid AND d.objsubid = 0
-        WHERE n.nspname = 'public' 
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') 
           AND c.relkind IN ('r', 'p');
-      `;
+      `);
       for (const row of tableCommentRows) {
         if (row.table_comment && !tableCommentsMap.has(row.table_name)) {
           tableCommentsMap.set(row.table_name, String(row.table_comment).trim());
@@ -570,8 +632,9 @@ export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema>
       }
     }
     try {
-      const colCommentRows = await sql`
+      const colCommentRows = userRows(await sql`
         SELECT 
+          n.nspname AS table_schema,
           c.relname AS table_name,
           a.attname AS column_name,
           COALESCE(d.description, pg_catalog.col_description(c.oid, a.attnum)) AS column_comment
@@ -579,11 +642,11 @@ export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema>
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
         LEFT JOIN pg_catalog.pg_description d ON d.objoid = c.oid AND d.objsubid = a.attnum
-        WHERE n.nspname = 'public'
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
           AND c.relkind IN ('r', 'p')
           AND a.attnum > 0
           AND NOT a.attisdropped;
-      `;
+      `);
       for (const row of colCommentRows) {
         const key = `${row.table_name}.${row.column_name}`;
         if (row.column_comment && !columnCommentsMap.has(key)) {
@@ -660,6 +723,15 @@ export async function introspectPostgres(dbUrl: string): Promise<DatabaseSchema>
 /**
  * Introspects embedded PGlite database (@pglite/core) from file or schema.sql
  */
+/** The schema loader of `com test` / `com dev` (src/core/schema-sql.ts), to load schema.sql the same way here */
+let schemaLoader: { withSchemas: (ddl: string) => string; repairSchemaSql: (ddl: string) => string } | null = null;
+function loadSchemaSql(ddl: string): string {
+  schemaLoader ??= new Function(
+    new Bun.Transpiler({ loader: "ts" }).transformSync(SCHEMA_SQL_RUNTIME + "\nreturn { withSchemas, repairSchemaSql };"),
+  )();
+  return schemaLoader!.withSchemas(schemaLoader!.repairSchemaSql(ddl));
+}
+
 export async function introspectPGLite(
   projectDir: string,
   customDbPath?: string
@@ -678,7 +750,7 @@ export async function introspectPGLite(
     pglite = new PGliteClass(fullDbPath);
   } else if (existsSync(schemaSqlPath)) {
     pglite = new PGliteClass();
-    const ddl = readFileSync(schemaSqlPath, "utf-8");
+    const ddl = loadSchemaSql(readFileSync(schemaSqlPath, "utf-8"));
     await pglite.exec(ddl);
   } else {
     throw new Error(`No database file found at ${fullDbPath} and no schema.sql found at ${schemaSqlPath}`);
@@ -686,31 +758,32 @@ export async function introspectPGLite(
 
   try {
     let tableRowsRaw: any = await pglite.query(`
-      SELECT table_name, comment 
+      SELECT table_schema, table_name, comment 
       FROM information_schema.tables 
-      WHERE table_schema = 'public' 
+      WHERE table_schema NOT IN ('pg_catalog', 'information_schema') 
         AND table_type = 'BASE TABLE'
       ORDER BY table_name;
     `);
-    let tableRows = Array.isArray(tableRowsRaw?.rows) ? tableRowsRaw.rows : (Array.isArray(tableRowsRaw) ? tableRowsRaw : []);
+    let tableRows = userRows(Array.isArray(tableRowsRaw?.rows) ? tableRowsRaw.rows : (Array.isArray(tableRowsRaw) ? tableRowsRaw : []));
 
     if (tableRows.length === 0 && existsSync(schemaSqlPath)) {
       try {
-        const ddl = readFileSync(schemaSqlPath, "utf-8");
+        const ddl = loadSchemaSql(readFileSync(schemaSqlPath, "utf-8"));
         await pglite.exec(ddl);
         tableRowsRaw = await pglite.query(`
-          SELECT table_name, comment 
+          SELECT table_schema, table_name, comment 
           FROM information_schema.tables 
-          WHERE table_schema = 'public' 
+          WHERE table_schema NOT IN ('pg_catalog', 'information_schema') 
             AND table_type = 'BASE TABLE'
           ORDER BY table_name;
         `);
-        tableRows = Array.isArray(tableRowsRaw?.rows) ? tableRowsRaw.rows : (Array.isArray(tableRowsRaw) ? tableRowsRaw : []);
+        tableRows = userRows(Array.isArray(tableRowsRaw?.rows) ? tableRowsRaw.rows : (Array.isArray(tableRowsRaw) ? tableRowsRaw : []));
       } catch {}
     }
 
     const columnRowsRaw: any = await pglite.query(`
       SELECT 
+        table_schema,
         table_name,
         column_name,
         data_type,
@@ -719,13 +792,14 @@ export async function introspectPGLite(
         column_default,
         comment
       FROM information_schema.columns 
-      WHERE table_schema = 'public' 
+      WHERE table_schema NOT IN ('pg_catalog', 'information_schema') 
       ORDER BY table_name, ordinal_position;
     `);
-    const columnRows = Array.isArray(columnRowsRaw?.rows) ? columnRowsRaw.rows : (Array.isArray(columnRowsRaw) ? columnRowsRaw : []);
+    const columnRows = userRows(Array.isArray(columnRowsRaw?.rows) ? columnRowsRaw.rows : (Array.isArray(columnRowsRaw) ? columnRowsRaw : []));
 
     const pkRowsRaw: any = await pglite.query(`
       SELECT
+        tc.table_schema,
         tc.table_name, 
         kcu.column_name
       FROM information_schema.table_constraints tc
@@ -733,14 +807,16 @@ export async function introspectPGLite(
         ON tc.constraint_name = kcu.constraint_name
         AND tc.table_schema = kcu.table_schema
       WHERE tc.constraint_type = 'PRIMARY KEY'
-        AND tc.table_schema = 'public';
+        AND tc.table_schema NOT IN ('pg_catalog', 'information_schema');
     `);
-    const pkRows = Array.isArray(pkRowsRaw?.rows) ? pkRowsRaw.rows : (Array.isArray(pkRowsRaw) ? pkRowsRaw : []);
+    const pkRows = userRows(Array.isArray(pkRowsRaw?.rows) ? pkRowsRaw.rows : (Array.isArray(pkRowsRaw) ? pkRowsRaw : []));
 
     const fkRowsRaw: any = await pglite.query(`
       SELECT 
+        tc.table_schema,
         tc.table_name,
         kcu.column_name,
+        ccu.table_schema AS foreign_table_schema,
         ccu.table_name AS foreign_table_name,
         ccu.column_name AS foreign_column_name
       FROM information_schema.table_constraints AS tc
@@ -751,9 +827,12 @@ export async function introspectPGLite(
         ON ccu.constraint_name = tc.constraint_name
         AND ccu.table_schema = tc.table_schema
       WHERE tc.constraint_type = 'FOREIGN KEY'
-        AND tc.table_schema = 'public';
+        AND tc.table_schema NOT IN ('pg_catalog', 'information_schema');
     `);
-    const fkRows = Array.isArray(fkRowsRaw?.rows) ? fkRowsRaw.rows : (Array.isArray(fkRowsRaw) ? fkRowsRaw : []);
+    const fkRows = userRows(Array.isArray(fkRowsRaw?.rows) ? fkRowsRaw.rows : (Array.isArray(fkRowsRaw) ? fkRowsRaw : [])).map((r: any) => ({
+      ...r,
+      foreign_table_name: qualifiedName(r.foreign_table_schema, r.foreign_table_name),
+    }));
 
     const primaryKeyMap = new Set<string>();
     for (const row of pkRows) {
@@ -933,7 +1012,7 @@ function tableConstraints(table: TableMeta): ConstraintMeta[] {
       name: "",
       type: "f",
       foreignTable,
-      definition: `FOREIGN KEY (${quoteIdent(col.name)}) REFERENCES ${quoteIdent(foreignTable)}(${quoteIdent(foreignColumn)})`,
+      definition: `FOREIGN KEY (${quoteIdent(col.name)}) REFERENCES ${quoteRelation(foreignTable)}(${quoteIdent(foreignColumn)})`,
     });
   }
   return out;
@@ -986,6 +1065,11 @@ export function generateSqlDdl(schema: DatabaseSchema): string {
     lines.push("");
   }
 
+  // Tables of a tool live in its own schema ("diem_danh.checkins")
+  const schemas = [...new Set(schema.tables.filter((t) => t.name.includes(".")).map((t) => t.name.split(".")[0]))];
+  for (const name of schemas) lines.push(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(name)};`);
+  if (schemas.length) lines.push("");
+
   const { ordered, late, constraints } = orderTables(schema.tables);
   for (const table of ordered) {
     lines.push("-- ----------------------------------------------------------------------------");
@@ -994,7 +1078,7 @@ export function generateSqlDdl(schema: DatabaseSchema): string {
       lines.push(`-- Description: ${table.comment}`);
     }
     lines.push("-- ----------------------------------------------------------------------------");
-    lines.push(`CREATE TABLE IF NOT EXISTS "${table.name}" (`);
+    lines.push(`CREATE TABLE IF NOT EXISTS ${quoteRelation(table.name)} (`);
 
     const colDefs: string[] = [];
     const totalCols = table.columns.length;
@@ -1041,7 +1125,7 @@ export function generateSqlDdl(schema: DatabaseSchema): string {
     // Add standard PostgreSQL COMMENT ON TABLE
     if (table.comment) {
       const escapedComment = table.comment.replace(/'/g, "''");
-      lines.push(`COMMENT ON TABLE "${table.name}" IS '${escapedComment}';`);
+      lines.push(`COMMENT ON TABLE ${quoteRelation(table.name)} IS '${escapedComment}';`);
     }
 
     // Add standard PostgreSQL COMMENT ON COLUMN
@@ -1049,7 +1133,7 @@ export function generateSqlDdl(schema: DatabaseSchema): string {
       if (col.comment) {
         const escapedColComment = col.comment.replace(/'/g, "''");
         lines.push(
-          `COMMENT ON COLUMN "${table.name}"."${col.name}" IS '${escapedColComment}';`
+          `COMMENT ON COLUMN ${quoteRelation(table.name)}."${col.name}" IS '${escapedColComment}';`
         );
       }
     }
@@ -1063,8 +1147,8 @@ export function generateSqlDdl(schema: DatabaseSchema): string {
   for (const [table, keys] of late) {
     for (const fk of keys) {
       // Without a name from the catalog: the one PostgreSQL gives an inline REFERENCES, to never add a second key
-      const name = fk.name || `${table}_${/^FOREIGN KEY \("(.+?)"\)/.exec(fk.definition)?.[1] ?? fk.foreignTable}_fkey`;
-      rules.push(ifMissing(`ALTER TABLE ${quoteIdent(table)} ADD CONSTRAINT ${quoteIdent(name)} ${fk.definition};`));
+      const name = fk.name || `${table.split(".").pop()}_${/^FOREIGN KEY \("(.+?)"\)/.exec(fk.definition)?.[1] ?? fk.foreignTable}_fkey`;
+      rules.push(ifMissing(`ALTER TABLE ${quoteRelation(table)} ADD CONSTRAINT ${quoteIdent(name)} ${fk.definition};`));
     }
   }
 

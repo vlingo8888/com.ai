@@ -92,9 +92,25 @@ function fetchModel(path, keys, fresh = false, from = null) {
   if (from) headers["Nata-Url"] = encodeURIComponent(from);
   const response = fetch(ORIGIN + path, { headers }).then((res) => {
     syncFonts(res.headers.get("x-nata-fonts"));
-    return res;
+    return flightResponse(res);
   });
   return createFromFetch(response, { callServer });
+}
+
+/**
+ * A page that failed answers with the error page instead of a payload, which the Flight client can only
+ * call "Connection closed.": throw the error that page shows. By content type, not status: a 404 page
+ * rendered as a payload is fine.
+ */
+async function flightResponse(res) {
+  const type = res.headers.get("content-type") || "";
+  if (type.includes("text/x-component")) return res;
+  const text = await res.text();
+  const shown = type.includes("text/html") ? new DOMParser().parseFromString(text, "text/html").querySelector("pre")?.textContent : text;
+  const error = new Error((shown || "").trim().slice(0, 4000) || `Không tải được trang (HTTP ${res.status})`);
+  // The frames of this function say nothing about the app's error
+  error.stack = "";
+  throw error;
 }
 
 /** The page uses a font the document does not have yet (next/font): fetch the font stylesheet */
@@ -202,7 +218,7 @@ async function callServer(id, args) {
     method: "POST",
     headers: { Accept: "text/x-component", "Next-Action": id, "Nata-Router-State": routerState(current ? current.keys : []) },
     body: await encodeReply(args),
-  });
+  }).then(flightResponse);
   const result = await createFromFetch(response, { callServer });
   if (result.redirect) navigate(result.redirect, { replace: true });
   else if (result.f) {
@@ -245,14 +261,38 @@ function Router({ initial }) {
 
 /**
  * Zalo renders into the app container: the root layout's <html> and <body> become a fragment, their
- * attributes go to the real document elements
+ * attributes go to the real document elements. Left in, React would take the real <html>/<body> as
+ * singletons of a root mounted inside <body>, and its event dispatch loops forever on the first
+ * input (typing freezes the app).
  */
 function withoutDocument(node) {
+  return node ? h(WithoutDocument, { node }) : node;
+}
+
+const REACT_LAZY = Symbol.for("react.lazy");
+
+/** The element behind a Flight reference (the payload outlines elements as lazy nodes) */
+function resolveLazy(node) {
+  for (let i = 0; node && node.$$typeof === REACT_LAZY && i < 20; i++) {
+    try {
+      node = node._init(node._payload);
+    } catch (thrown) {
+      if (!thrown || typeof thrown.then !== "function") throw thrown;
+      // Still streaming: suspend until it resolves, then read it again
+      React.use(thrown);
+    }
+  }
+  return node;
+}
+
+function WithoutDocument({ node }) {
+  node = resolveLazy(node);
   if (!node || node.type !== "html") return node;
   const { children, className, lang } = node.props;
   if (lang) document.documentElement.lang = lang;
   if (className) document.documentElement.className = className;
   const parts = React.Children.toArray(children).flatMap((child) => {
+    child = resolveLazy(child);
     if (!child || child.type === "head") return [];
     if (child.type === "body") {
       if (child.props.className) document.body.className = child.props.className;
@@ -287,8 +327,13 @@ function inlineFlight() {
   });
 }
 
+// Nothing is mounted: the first render failed, or an uncaught error made React remove the whole tree.
+// A hot update has nothing to update then, only loading the page again shows the corrected code
+let rootDead = false;
+
 const rootOptions = {
   onUncaughtError: (error) => {
+    rootDead = true;
     console.error(error);
     reportIssue(error, "runtime");
   },
@@ -312,6 +357,7 @@ async function start() {
     current = await createFromReadableStream(inlineFlight(), { callServer });
   } catch (error) {
     console.error("[router] could not read the page payload:", error);
+    rootDead = true;
     reportIssue(error, "runtime");
     return;
   }
@@ -333,6 +379,7 @@ async function startZalo() {
   try {
     current = await fetchModel(pathOf(url), []);
   } catch (error) {
+    rootDead = true;
     reportIssue(error, "runtime");
     return;
   }
@@ -350,6 +397,14 @@ async function startZalo() {
 // ---------- dev: styles and HMR ----------
 
 async function refreshStyles() {
+  // Also carries the stylesheets server components import; the version stays, the next page compares it
+  const fonts = document.getElementById("_nata_fonts");
+  if (fonts) {
+    fetch(ORIGIN + "/_nata/fonts.css?t=" + Date.now())
+      .then((res) => (res.ok ? res.text() : fonts.textContent))
+      .then((css) => fonts.textContent !== css && (fonts.textContent = css))
+      .catch(() => {});
+  }
   const zaloStyles = document.getElementById("_zmp_styles");
   if (zaloStyles) zaloStyles.href = zaloStyles.href.split("?")[0] + "?t=" + Date.now();
   const style = document.getElementById("_nata_custom_css");
@@ -373,6 +428,8 @@ async function onHmr(data) {
     await refreshStyles();
   } else if (data.type === "full_reload") {
     // Many files changed at once (plugin install, checkout): one fresh page load
+    location.reload();
+  } else if (rootDead && (data.type === "update" || data.type === "reload")) {
     location.reload();
   } else if (data.type === "update" && data.module) {
     clearBlockingErrors();

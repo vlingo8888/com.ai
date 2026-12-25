@@ -94,3 +94,42 @@ fn graph_006_react_18_projects_keep_the_client_rendered_pipeline() {
     assert_eq!(super::react_major(&dir), Some(18));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn graph_007_stylesheets_survive_a_worker_restart() {
+    let dir = std::env::temp_dir().join(format!("nata_graph_css_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (layout, page) = (dir.join("layout.tsx"), dir.join("page.tsx"));
+    std::fs::write(&layout, "").unwrap();
+    std::fs::write(&page, "").unwrap();
+    let with_css = |names: &[&str]| CompiledModule { stylesheets: names.iter().map(|n| n.to_string()).collect(), ..Default::default() };
+    let mut g = ModuleGraph::default();
+    g.upsert(&layout, Layer::Rsc, [0; 32], &with_css(&["app/a.css"]));
+    g.upsert(&page, Layer::Rsc, [0; 32], &with_css(&["app/b.css", "node_modules/x/x.css"]));
+    g.reset_server_layers();
+    assert_eq!(g.stylesheets(), ["node_modules/x/x.css", "app/a.css", "app/b.css"]);
+    // The browser build of the same file names none, and changes nothing
+    g.upsert(&page, Layer::Client, [0; 32], &with_css(&[]));
+    assert_eq!(g.stylesheets().len(), 3);
+    // An import taken out, a file deleted
+    g.upsert(&page, Layer::Rsc, [1; 32], &with_css(&[]));
+    assert_eq!(g.stylesheets(), ["app/a.css"]);
+    std::fs::remove_file(&layout).unwrap();
+    assert!(g.stylesheets().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graph_008_a_package_is_wanted_while_a_file_imports_it() {
+    let file = std::env::temp_dir().join(format!("nata_graph_pkg_{}.tsx", std::process::id()));
+    std::fs::write(&file, "import 'foo-ui-kit'").unwrap();
+    let compiled = CompiledModule { missing_packages: vec!["foo-ui-kit".into()], ..Default::default() };
+    let mut g = ModuleGraph::default();
+    g.upsert(&file, Layer::Rsc, *blake3::hash(b"import 'foo-ui-kit'").as_bytes(), &compiled);
+    assert!(g.needs_package("foo-ui-kit") && !g.needs_package("other"));
+    // The import was taken out, the page not loaded since
+    std::fs::write(&file, "").unwrap();
+    assert!(!g.needs_package("foo-ui-kit"));
+    std::fs::remove_file(&file).unwrap();
+    assert!(!g.needs_package("foo-ui-kit"));
+}

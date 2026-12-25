@@ -31,6 +31,20 @@ pub struct BuildManifest {
     /// The app has intercepting routes: Flight payloads depend on where a navigation comes from, so
     /// they are never served from the page cache
     pub intercepting: bool,
+    /// CSS of `next/font` and of the stylesheets server components import, of every page
+    #[serde(default)]
+    pub fonts: Option<FontStyles>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FontStyles {
+    /// Relative to the build directory
+    pub file: String,
+    pub version: String,
+    /// `/_nata/fonts/local/<name>` → file
+    #[serde(default)]
+    pub local: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +140,21 @@ pub fn styles(root: &Path) -> Option<Arc<str>> {
     let css: Arc<str> = std::fs::read_to_string(build_dir(root).join(file)).ok()?.into();
     *CSS.write().unwrap_or_else(|e| e.into_inner()) = Some((manifest.build_id.clone(), css.clone()));
     Some(css)
+}
+
+/// The CSS of `BuildManifest::fonts` and its version, read once
+pub fn fonts(root: &Path) -> Option<(String, String)> {
+    static CSS: RwLock<Option<(String, Arc<str>)>> = RwLock::new(None);
+    let manifest = current()?;
+    let fonts = manifest.fonts.as_ref()?;
+    if let Some((id, css)) = CSS.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *id == manifest.build_id {
+            return Some((css.to_string(), fonts.version.clone()));
+        }
+    }
+    let css: Arc<str> = std::fs::read_to_string(build_dir(root).join(&fonts.file)).ok()?.into();
+    *CSS.write().unwrap_or_else(|e| e.into_inner()) = Some((manifest.build_id.clone(), css.clone()));
+    Some((css.to_string(), fonts.version.clone()))
 }
 
 /// Document globals of a production build: client reference ids load their bundled file, and the

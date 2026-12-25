@@ -313,18 +313,95 @@ pub async fn font_css(root: &Path, request: &FontRequest) -> String {
     css
 }
 
-/// CSS for every font the project loads, and the version of that set
-pub async fn stylesheet(root: &Path) -> (String, u32) {
-    let (fonts, version) = {
+/// CSS for every font the project loads and every stylesheet its server components import, and the
+/// version of that set
+pub async fn stylesheet(root: &Path) -> (String, String) {
+    // `com start` loads modules as pages ask for them: the build has seen them all
+    if let Some(built) = crate::build::manifest::fonts(root) {
+        return built;
+    }
+    let (fonts, stylesheets, version) = {
         let graph = crate::module_graph::for_root(root);
         let graph = graph.read().unwrap_or_else(|e| e.into_inner());
-        (graph.fonts(), graph.fonts_version)
+        (graph.fonts(), graph.stylesheets(), graph.fonts_version)
     };
     let mut css = String::new();
     for font in fonts {
         css.push_str(&font_css(root, &font).await);
     }
+    if stylesheets.is_empty() {
+        return (css, version.to_string());
+    }
+    // An `@import` after any rule is ignored
+    let mut imports = String::new();
+    for name in stylesheets {
+        match crate::css_compiler::stylesheet::component_css(root, &name) {
+            // Inlined in a `<style>` of the document
+            Ok(Some((sheet, _))) => {
+                let sheet = sheet.replace("</style", "<\\/style");
+                let (first, rules) = sheet.split_at(leading_imports(&sheet));
+                imports.push_str(first);
+                css.push_str(rules);
+            }
+            Ok(None) => {}
+            Err(message) => crate::term::error(&format!("Could not load ./{name}"), Some(&message), None),
+        }
+    }
+    css.insert_str(0, &imports);
+    // Follows the content: these files are edited while the page is open
+    let version = blake3::hash(css.as_bytes()).to_hex()[..16].to_string();
     (css, version)
+}
+
+/// Where the `@import` statements at the start of a stylesheet end (`@layer a, b;` may stand among them). A
+/// `;` inside a string or `url(...)` ends nothing: Google Fonts addresses have some
+fn leading_imports(css: &str) -> usize {
+    let (mut end, mut at) = (0, 0);
+    loop {
+        at += css[at..].len() - css[at..].trim_start().len();
+        let rest = &css[at..];
+        if rest.starts_with("/*") {
+            let Some(close) = rest.find("*/") else { return end };
+            at += close + 2;
+            continue;
+        }
+        if !rest.starts_with("@import") && !rest.starts_with("@layer") {
+            return end;
+        }
+        let (mut quote, mut depth, mut escaped) = (None, 0, false);
+        let stop = rest.find(|c: char| {
+            if std::mem::take(&mut escaped) {
+                return false;
+            }
+            match (c, quote) {
+                ('\\', _) => escaped = true,
+                (_, Some(q)) => quote = quote.filter(|_| c != q),
+                ('"' | '\'', None) => quote = Some(c),
+                ('(', None) => depth += 1,
+                (')', None) => depth -= 1,
+                (';' | '{', None) => return depth == 0,
+                _ => {}
+            }
+            false
+        });
+        let Some(stop) = stop.filter(|stop| rest[*stop..].starts_with(';')) else { return end };
+        at += stop + 1;
+        if rest.starts_with("@import") {
+            end = at;
+        }
+    }
+}
+
+/// Files of `next/font/local` a build knows, by the name they are served as; paths in the project are
+/// relative to it
+pub fn local_font_files(root: &Path) -> std::collections::BTreeMap<String, PathBuf> {
+    let files = local_files().lock().unwrap_or_else(|e| e.into_inner());
+    files.iter().map(|(name, file)| (name.clone(), file.strip_prefix(root).unwrap_or(file).to_path_buf())).collect()
+}
+
+/// `com start`: the files `local_font_files` listed in the build
+pub fn register_local_fonts(root: &Path, files: &std::collections::BTreeMap<String, PathBuf>) {
+    local_files().lock().unwrap_or_else(|e| e.into_inner()).extend(files.iter().map(|(name, file)| (name.clone(), root.join(file))));
 }
 
 /// `/_nata/fonts/<file>` (downloaded Google fonts) and `/_nata/fonts/local/<name>`
@@ -366,6 +443,34 @@ mod tests {
         assert_eq!(google_query(&request("google", "Inter", json!({})), false), "Inter");
         assert_eq!(google_query(&request("google", "Roboto Mono", json!({ "weight": ["400", "700"] })), true), "Roboto+Mono:wght@400;700");
         assert_eq!(google_query(&request("google", "Lora", json!({ "weight": "400", "style": ["normal", "italic"] })), true), "Lora:ital,wght@0,400;1,400");
+    }
+
+    #[test]
+    fn imports_at_the_start_of_a_stylesheet_are_found_whole() {
+        let split = |css: &str| css.split_at(leading_imports(css)).0.to_string();
+        let google = "@import \"https://fonts.googleapis.com/css2?family=Inter:wght@400;700\";";
+        assert_eq!(split(&format!("{google}.a{{color:red}}")), google);
+        let url = "@layer base,ui;@import url(https://x.com/a;b.css) layer(base) screen; /* c; */ @import 'b.css';";
+        assert_eq!(split(&format!("{url}@layer ui{{.a{{color:red}}}}")), url);
+        assert_eq!(split("@layer base,ui;.a{color:red}"), "");
+        assert_eq!(split(".a{color:red}"), "");
+        assert_eq!(split(""), "");
+    }
+
+    #[tokio::test]
+    async fn imports_come_before_the_rules_of_other_stylesheets() {
+        let root = std::env::temp_dir().join(format!("nata_css_imports_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("app/layout.tsx"), "").unwrap();
+        std::fs::write(root.join("app/a.css"), ".a { color: red; }").unwrap();
+        std::fs::write(root.join("app/b.css"), "@import url(\"https://fonts.googleapis.com/css2?family=Inter:wght@400;700\");\n.b { color: blue; }").unwrap();
+        let compiled = crate::swc_compiler::CompiledModule { stylesheets: vec!["app/a.css".into(), "app/b.css".into()], ..Default::default() };
+        let graph = crate::module_graph::for_root(&root);
+        graph.write().unwrap().upsert(&root.join("app/layout.tsx"), crate::resolver::Layer::Rsc, [0; 32], &compiled);
+        let (css, _) = stylesheet(&root).await;
+        assert_eq!(css, "@import \"https://fonts.googleapis.com/css2?family=Inter:wght@400;700\";.a{color:red}.b{color:#00f}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

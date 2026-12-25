@@ -310,8 +310,16 @@ export function callEngine(cmd: string, input: unknown): Promise<{ meta: any; bo
 (globalThis as any).__NATA_CALL_ENGINE__ = callEngine;
 
 function buildError(meta: any): Error {
-  const err: any = new Error(meta?.error?.message ?? meta?.message ?? "module failed to load");
-  if (meta?.error) err.__nataBuildError = meta.error;
+  const error = meta?.error;
+  const text: string = error?.message ?? meta?.message ?? "module failed to load";
+  // Where it is in the project's code, then the code: the stack only leads here
+  const place = error?.line ? `${error.file}:${error.line}` : error?.file;
+  const err: any = new Error(place && !text.includes(place) ? `${place}: ${text}` : text);
+  if (error) {
+    // Not listed when the error is printed
+    Object.defineProperty(err, "__nataBuildError", { value: error });
+    err.stack = error.frame ? `${err.message}\n\n${error.frame}` : err.message;
+  }
   return err;
 }
 
@@ -409,6 +417,9 @@ let evalCounter = 0;
 
 async function runCommand(cmd: string, input: any, body: Uint8Array): Promise<Handled> {
   switch (cmd) {
+    // Whether the event loop runs: code that never ends blocks it, and every request with it
+    case "ping":
+      return {};
     case "ssr": {
       const { runSsr } = await import(join(nataDir, "ssr_runtime.ts"));
       return { output: await runSsr(input) };
@@ -474,7 +485,7 @@ async function runCommand(cmd: string, input: any, body: Uint8Array): Promise<Ha
     }
     case "rpc": {
       const { runRpc } = await import(join(nataDir, "rpc_runtime.ts"));
-      const result = await runRpc(input);
+      const result = await runRpc(input, body);
       return { output: result.payload, code: result.code };
     }
     case "css":
@@ -601,8 +612,10 @@ async function handleRequest(id: number, meta: any, body: Uint8Array) {
     if (handled.head !== undefined && store.globals.__NATA_RENDER__) result.render = store.globals.__NATA_RENDER__;
   } catch (err: any) {
     explainServerError(err);
-    store.stderr.push(String(err?.stack || err?.message || err) + "\n");
     result = { ok: false, code: 1, error: String(err?.message || err) };
+    // A module that does not compile: the engine has logged it, and the page shows this
+    if (err?.__nataBuildError) result.buildError = err.stack;
+    else store.stderr.push(String(err?.stack || err?.message || err) + "\n");
   }
   result.logs = { stdout: store.stdout.join("").replace(DELIMITED, ""), stderr: store.stderr.join("") };
   sendFrame(KIND_RESULT, id, result, responseBody);

@@ -49,6 +49,9 @@ pub async fn run(root: PathBuf, port: u16, hostname: String, target: String) -> 
     let build_id = manifest.build_id.clone();
     manifest::install(manifest.clone());
     let _ = STARTED.set(Instant::now());
+    if let Some(fonts) = &manifest.fonts {
+        crate::font_loader::register_local_fonts(&root, &fonts.local);
+    }
     load_pages(&root, &manifest);
 
     let state = DevServer::prepare(root.clone(), target).await;
@@ -186,7 +189,7 @@ pub fn write_precompressed(file: &Path, body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn content_type(path: &str) -> &'static str {
+pub fn content_type(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or("") {
         "js" | "mjs" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
@@ -334,7 +337,8 @@ fn load_pages(root: &Path, manifest: &BuildManifest) {
     let mut cache = cache().write().unwrap_or_else(|e| e.into_inner());
     for (path, page) in &manifest.pages {
         let Some(html) = load_variant(&dir.join(&page.html), vec![("content-type".into(), "text/html; charset=utf-8".into())]) else { continue };
-        let flight_headers = vec![("content-type".into(), "text/x-component".into()), ("vary".into(), "RSC, Nata-Router-State".into())];
+        let mut flight_headers = vec![("content-type".into(), "text/x-component".into()), ("vary".into(), "RSC, Nata-Router-State".into())];
+        flight_headers.extend(manifest.fonts.as_ref().map(|fonts| ("x-nata-fonts".into(), fonts.version.clone())));
         let flight = page.flight.as_ref().and_then(|f| load_variant(&dir.join(f), flight_headers));
         let entry = CachedPage {
             status: StatusCode::from_u16(page.status).unwrap_or(StatusCode::OK),

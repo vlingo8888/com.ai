@@ -390,6 +390,26 @@ fn mod_015_server_imports_of_packages_that_are_not_installed_are_listed() {
     assert!(dep.missing_packages.is_empty(), "{:?}", dep.missing_packages);
 }
 
+/// lucide-react 1.x: `node` (CommonJS, whole package) stands before `import` in its `exports`
+#[test]
+fn mod_016b_server_components_skip_the_commonjs_node_entry_of_a_barrel() {
+    let root = project(
+        "barrel_node_entry",
+        &[
+            ("app/page.tsx", "import { Star } from \"icons\";\nexport default function Page() { return <Star />; }\n"),
+            (
+                "node_modules/icons/package.json",
+                r#"{"name":"icons","sideEffects":false,"exports":{".":{"node":"./index.cjs","import":"./index.mjs","default":"./index.cjs"}}}"#,
+            ),
+            ("node_modules/icons/index.cjs", "const react = require('react');\nexports.Context = react.createContext({});\nexports.Star = () => null;\n"),
+            ("node_modules/icons/index.mjs", "export { default as Star } from './star.mjs';\n"),
+            ("node_modules/icons/star.mjs", "export default function Star() { return null; }\n"),
+        ],
+    );
+    let rsc = compile(&root, "app/page.tsx", Layer::Rsc).code;
+    assert!(rsc.contains("node_modules/icons/star.mjs") && !rsc.contains("index.cjs"), "{rsc}");
+}
+
 #[test]
 fn mod_016_server_layers_import_package_barrels_module_by_module() {
     let page = "import { Star as S, Moon, helper, icons } from \"icons\";\nimport { Plain } from \"plain\";\nimport { Boundary } from \"client-kit\";\nimport { Impure } from \"impure\";\nimport { Sealed } from \"sealed\";\nexport default function Page() { return [S, Moon, helper, icons, Plain, Boundary, Impure, Sealed]; }\n";
@@ -443,4 +463,99 @@ fn mod_016_server_layers_import_package_barrels_module_by_module() {
     assert!(client.contains("import S from \"/_nata/deps/icons/icons/star.mjs\""), "{client}");
     assert!(client.contains("import { helper } from \"/_nata/deps/icons/extra.mjs\""), "{client}");
     assert!(client.contains("from \"/_nata/deps/icons\"") && client.contains("from \"/_nata/deps/sealed\""), "{client}");
+}
+
+/// lucide-react 1.x dropped its brand icons: one of them must not stop a server page
+#[test]
+fn mod_017_server_layers_render_nothing_for_a_component_a_package_no_longer_exports() {
+    let barrel = "export { default as House } from \"./house.js\";\nexport * from \"./more.js\";\n";
+    let page = "import { House, Facebook, IconType, format } from \"icons\";\nconst I: IconType = House;\nexport default function Page() { return <><I /><Facebook />{format}</>; }\n";
+    let files = [
+        ("app/page.tsx", page),
+        ("node_modules/icons/package.json", r#"{"name":"icons","sideEffects":false,"module":"./index.js"}"#),
+        ("node_modules/icons/index.js", barrel),
+        ("node_modules/icons/house.js", "export default () => null;"),
+        ("node_modules/icons/more.js", "export const Star = () => null;"),
+    ];
+    let root = project("barrel_missing_name", &files);
+    for layer in [Layer::Rsc, Layer::Ssr] {
+        let out = compile(&root, "app/page.tsx", layer);
+        assert!(out.code.contains("const Facebook = (console.warn("), "{}", out.code);
+        assert!(out.code.contains(r#"\"Facebook\" is not exported by icons"#), "{}", out.code);
+        // A type is no export either, and a missing function still says so
+        assert!(!out.code.contains("IconType"), "{}", out.code);
+        assert!(out.code.contains("import { format }"), "{}", out.code);
+        assert!(!out.code.contains("nata-missing"), "{}", out.code);
+    }
+    // The export list is not known when a part of the package is CommonJS: the import stays as written
+    let mut unknown = files;
+    unknown[4].1 = "module.exports = { Facebook: () => null };";
+    let out = compile(&project("barrel_unknown_names", &unknown), "app/page.tsx", Layer::Rsc);
+    assert!(!out.code.contains("const Facebook"), "{}", out.code);
+}
+
+/// `swiper/css` has no .css in its name: only the file it resolves to says what it is
+#[test]
+fn mod_018_a_package_export_that_is_a_stylesheet_is_loaded_as_one() {
+    let root = project(
+        "css_by_exports",
+        &[
+            ("app/slider.tsx", "\"use client\";\nimport \"slider/css\";\nimport { Slider } from \"slider\";\nexport default Slider;\n"),
+            ("app/page.tsx", "import \"slider/css\";\nexport default function Page() { return null; }\n"),
+            ("node_modules/slider/package.json", r#"{"name":"slider","exports":{".":"./index.js","./css":"./slider.css"}}"#),
+            ("node_modules/slider/index.js", "export const Slider = () => null;"),
+            ("node_modules/slider/slider.css", ".slider { overflow: hidden }"),
+        ],
+    );
+    let out = compile(&root, "app/slider.tsx", Layer::Client);
+    assert!(out.code.contains("import \"/_nata/css/node_modules/slider/css\""), "{}", out.code);
+    let out = compile(&root, "app/page.tsx", Layer::Rsc);
+    assert!(out.code.contains("node_modules/slider/slider.css\"") && !out.code.contains("rsc:/slider.css"), "{}", out.code);
+    assert!(!out.imports.iter().any(|f| f.ends_with("slider.css")), "{:?}", out.imports);
+    let js = crate::css_compiler::stylesheet::css_module_js(&root, "node_modules/slider/css").unwrap();
+    assert!(js.contains(".slider{overflow:hidden}"), "{js}");
+}
+
+#[test]
+fn mod_019_a_browser_file_that_reads_a_server_key_says_so() {
+    let root = project(
+        "secret_in_browser",
+        &[
+            ("modules/ai/service.ts", "const key = process.env.OPENAI_KEY;\nexport const ask = () => key;\n"),
+            ("app/form.tsx", "\"use client\";\nexport default function Form() { return <p>{process.env.STRIPE_KEY}{process.env.NODE_ENV}</p>; }\n"),
+            ("app/plain.tsx", "\"use client\";\nexport default function Plain() { return <p>{process.env.NODE_ENV}{process.env.NEXT_PUBLIC_NAME}</p>; }\n"),
+        ],
+    );
+    let out = compile(&root, "modules/ai/service.ts", Layer::Client);
+    assert!(out.code.contains("modules/ai/service.ts") && out.code.contains("OPENAI_KEY") && out.code.contains("__NATA_REPORT_ISSUE__"), "{}", out.code);
+    // Not on the Issues badge: a client component may handle the missing value
+    let out = compile(&root, "app/form.tsx", Layer::Client);
+    assert!(out.code.contains("console.warn(") && out.code.contains("STRIPE_KEY") && !out.code.contains("__NATA_REPORT_ISSUE__"), "{}", out.code);
+    assert!(!compile(&root, "app/plain.tsx", Layer::Client).code.contains("console.warn("));
+    assert!(!compile(&root, "modules/ai/service.ts", Layer::Ssr).code.contains("console.warn("));
+}
+
+#[test]
+fn mod_020_server_components_name_the_stylesheets_the_page_carries() {
+    let root = project(
+        "server_stylesheets",
+        &[
+            ("node_modules/slider/package.json", r#"{"name":"slider","exports":{"./css":"./slider.css"}}"#),
+            ("node_modules/slider/slider.css", ".slider { overflow: hidden; }"),
+            ("app/card.module.css", ".title { color: red; }"),
+            ("app/extra.css", ".extra { color: blue; }"),
+            ("app/layout.tsx", "import \"slider/css\";\nimport \"./globals.css\";\nimport \"./extra.css\";\nimport s from \"./card.module.css\";\nexport default function Layout({ children }) { return <main className={s.title}>{children}</main>; }"),
+        ],
+    );
+    let out = compile(&root, "app/layout.tsx", Layer::Rsc);
+    assert_eq!(out.stylesheets, ["node_modules/slider/css", "app/globals.css", "app/extra.css", "app/card.module.css"]);
+    // Client components load theirs in the browser
+    assert!(compile(&root, "app/layout.tsx", Layer::Ssr).stylesheets.is_empty());
+    assert!(compile(&root, "app/layout.tsx", Layer::Client).stylesheets.is_empty());
+    let css = |name: &str| crate::css_compiler::stylesheet::component_css(&root, name).unwrap().map(|(css, _)| css);
+    assert_eq!(css("node_modules/slider/css").as_deref(), Some(".slider{overflow:hidden}"));
+    assert_eq!(css("app/globals.css"), None, "already in the page");
+    let mut graph = crate::module_graph::ModuleGraph::default();
+    graph.upsert(&root.join("app/layout.tsx"), Layer::Rsc, [0; 32], &out);
+    assert_eq!(graph.stylesheets(), ["node_modules/slider/css", "app/card.module.css", "app/extra.css", "app/globals.css"]);
 }

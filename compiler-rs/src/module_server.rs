@@ -36,11 +36,9 @@ async fn handle_call_inner(root: &Path, cmd: &str, input: &Value, _body: Vec<u8>
                 return (reply, code);
             }
             // `import { nanoid } from "nanoid"` in a server file, before `bun add nanoid`: install it,
-            // like the browser's dependencies (deps.rs), then compile the file again
-            let mut installed = false;
-            for name in &missing {
-                installed |= crate::deps::ensure_installed_for_worker(root, name).await.is_some();
-            }
+            // like the browser's dependencies (deps.rs), all in one install, then compile the file again
+            let installs = missing.iter().map(|name| crate::deps::ensure_installed_for_worker(root, name));
+            let installed = futures_util::future::join_all(installs).await.iter().any(|version| version.is_some());
             if !installed {
                 return (reply, code);
             }
@@ -176,6 +174,11 @@ fn load(root: &Path, input: &Value) -> (Value, Vec<u8>, Vec<String>) {
 
     match crate::module_graph::compile(root, &file, layer, &source) {
         Ok(compiled) => {
+            // Names the import and its line, instead of Bun's "Cannot find package '@/components'"
+            if let Some(err) = compiled.missing_file_error(&crate::swc_compiler::module::relative(root, &file), &source) {
+                let (reply, code) = error_reply(&err);
+                return (reply, code, Vec::new());
+            }
             let graph = crate::module_graph::for_root(root);
             let code = graph.read().unwrap_or_else(|e| e.into_inner()).versioned_code(&compiled.code, layer, &compiled.imports);
             dump(root, &file, layer, &code);

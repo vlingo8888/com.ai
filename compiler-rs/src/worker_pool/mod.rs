@@ -53,6 +53,16 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(800);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// …and up to this while a package installs: a page may be loading a module that waits for it
+const DRAIN_INSTALL_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a worker may take to answer a ping. Its event loop answers, whatever waits on the network or
+/// the database; only code that never gives it back does not
+const PING_TIMEOUT: Duration = Duration::from_secs(2);
+/// …and before it is killed for not answering: reading a big file or a heavy query keeps it busy for
+/// seconds, and killing it fails every request it has
+const STUCK_TIMEOUT: Duration = Duration::from_secs(10);
+/// A request must have run this long before an edit replaces a worker that does not answer
+const STUCK_AFTER: Duration = Duration::from_secs(10);
 
 /// Result of one worker command
 #[derive(Debug, Clone)]
@@ -125,10 +135,22 @@ enum PendingEntry {
 
 type Pending = Mutex<HashMap<u32, PendingEntry>>;
 
+/// A request the worker has not answered yet
+struct Running {
+    /// For the log: `modules/notes/service.ts → listNotes`, `/about`
+    label: String,
+    since: Instant,
+}
+
 struct Handle {
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
     child: tokio::sync::Mutex<Child>,
     pending: Arc<Pending>,
+    running: Mutex<HashMap<u32, Running>>,
+    /// Why the engine killed it (`replace_stuck`), told to the requests it had, and the request at fault
+    stuck: Mutex<Option<(String, Option<u32>)>>,
+    /// `replace_if_stuck` watches it already
+    watched: AtomicBool,
     alive: Arc<AtomicBool>,
     next_id: AtomicU32,
     inflight: AtomicUsize,
@@ -141,6 +163,85 @@ struct Handle {
 impl Handle {
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    fn exit_reason(&self) -> Option<String> {
+        self.stuck.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|(message, _)| message)
+    }
+
+    /// The requests it runs, the one that has waited longest first
+    fn requests(&self) -> Vec<(u32, String, Duration)> {
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list: Vec<_> = running.iter().map(|(id, r)| (*id, r.label.clone(), r.since.elapsed())).collect();
+        list.sort_by_key(|(id, _, waited)| (std::cmp::Reverse(*waited), *id));
+        list
+    }
+
+    /// Whether the worker's event loop runs
+    async fn answers(self: &Arc<Self>, within: Duration) -> bool {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, PendingEntry::Once(tx));
+        let ping = async {
+            // Also stuck here when the worker stopped reading and the pipe is full
+            let frame = encode_frame(KIND_REQUEST, id, &serde_json::json!({ "cmd": "ping", "input": {} }), &[]);
+            write_frame(&self.stdin, frame).await.is_ok() && rx.await.is_ok()
+        };
+        let answered = tokio::time::timeout(within, ping).await.unwrap_or(false);
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        answered
+    }
+
+    /// Kills the worker if its event loop does not run any more (`while (true) {}` in a Server Action
+    /// blocks every page); the next request starts another
+    async fn replace_stuck(self: &Arc<Self>) -> bool {
+        if !self.is_alive() || self.answers(STUCK_TIMEOUT).await || !self.is_alive() {
+            return false;
+        }
+        let requests = self.requests();
+        let id = requests.first().map(|(id, _, _)| *id);
+        let message = stuck_message(requests.into_iter().map(|(_, label, _)| label).collect());
+        crate::term::error("Server code never ends", Some(&message), None);
+        *self.stuck.lock().unwrap_or_else(|e| e.into_inner()) = Some((message, id));
+        self.alive.store(false, Ordering::SeqCst);
+        let _ = self.child.lock().await.start_kill();
+        true
+    }
+}
+
+/// What the user is told about a worker that does not answer. With several requests running, any of them
+/// may be the one that never ends
+fn stuck_message(mut labels: Vec<String>) -> String {
+    let mut seen = std::collections::HashSet::new();
+    labels.retain(|label| seen.insert(label.clone()));
+    let what = match labels.as_slice() {
+        [] => "Đoạn code trong app chạy mãi không dừng".to_string(),
+        [one] => format!("Đoạn code trong {one} chạy mãi không dừng"),
+        [first @ .., last] => format!("Có thể một trong những đoạn code này chạy mãi không dừng: {} hoặc {last}", first.join(", ")),
+    };
+    format!("{what}, nên cả app bị đứng. Hãy kiểm tra vòng lặp (while, for) hoặc hàm tự gọi lại chính nó.")
+}
+
+/// How a request is named to the user
+fn request_label(root: &Path, cmd: &str, input: &serde_json::Value) -> String {
+    let text = |key: &str| input[key].as_str().unwrap_or("").to_string();
+    let relative = |path: &str| {
+        let path = path.split('?').next().unwrap_or(path).trim_start_matches("rsc:");
+        path.strip_prefix(&*format!("{}/", crate::rpc::clean_path(root))).unwrap_or(path).to_string()
+    };
+    match cmd {
+        "rpc" => format!("{} → {}", text("clean"), text("action")),
+        "action" => {
+            let graph = crate::module_graph::for_root(root);
+            let graph = graph.read().unwrap_or_else(|e| e.into_inner());
+            match graph.action(&text("actionId")) {
+                Some((file, export)) => format!("{} → {export}", relative(&crate::rpc::clean_path(file))),
+                None => input["route"]["pathname"].as_str().unwrap_or("/").to_string(),
+            }
+        }
+        "rsc" => format!("trang {}", input["route"]["pathname"].as_str().unwrap_or("/")),
+        "route" => relative(&text("filePath")),
+        other => other.to_string(),
     }
 }
 
@@ -453,6 +554,9 @@ async fn spawn(root: &Path) -> Result<Arc<Handle>, String> {
         stdin,
         child: tokio::sync::Mutex::new(child),
         pending,
+        running: Mutex::new(HashMap::new()),
+        stuck: Mutex::new(None),
+        watched: AtomicBool::new(false),
         alive,
         next_id: AtomicU32::new(1),
         inflight: AtomicUsize::new(0),
@@ -488,11 +592,14 @@ pub async fn shutdown_all() {
 }
 
 async fn shutdown(handle: Arc<Handle>) {
-    let deadline = Instant::now() + DRAIN_TIMEOUT;
-    while handle.inflight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+    let started = Instant::now();
+    let patience = || if crate::deps::install_running() { DRAIN_INSTALL_TIMEOUT } else { DRAIN_TIMEOUT };
+    while handle.is_alive() && handle.inflight.load(Ordering::SeqCst) > 0 && started.elapsed() < patience() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let _ = write_frame(&handle.stdin, encode_frame(KIND_SHUTDOWN, 0, &serde_json::json!({}), &[])).await;
+    // Bounded: the pipe of a worker that stopped reading may be full
+    let bye = write_frame(&handle.stdin, encode_frame(KIND_SHUTDOWN, 0, &serde_json::json!({}), &[]));
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, bye).await;
     let mut child = handle.child.lock().await;
     // Graceful exit lets PGlite flush; kill only if it hangs
     if tokio::time::timeout(SHUTDOWN_GRACE, child.wait()).await.is_err() {
@@ -501,10 +608,22 @@ async fn shutdown(handle: Arc<Handle>) {
 }
 
 /// Decrements the in-flight counter however the request ends
-struct InflightGuard(Arc<Handle>);
+struct InflightGuard(Arc<Handle>, Option<u32>);
+
+impl InflightGuard {
+    /// Lists the request among those the worker runs, until it ends
+    fn running(&mut self, id: u32, root: &Path, cmd: &str, input: &serde_json::Value) {
+        self.1 = Some(id);
+        let request = Running { label: request_label(root, cmd, input), since: Instant::now() };
+        self.0.running.lock().unwrap_or_else(|e| e.into_inner()).insert(id, request);
+    }
+}
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
+        if let Some(id) = self.1 {
+            self.0.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        }
         self.0.inflight.fetch_sub(1, Ordering::SeqCst);
         *self.0.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
@@ -525,7 +644,7 @@ async fn acquire(root: &Path) -> Result<InflightGuard, WorkerError> {
     let handle = guard.as_ref().expect("worker started above").clone();
     // Counted while the slot is still locked, so a concurrent restart drains this request
     handle.inflight.fetch_add(1, Ordering::SeqCst);
-    Ok(InflightGuard(handle))
+    Ok(InflightGuard(handle, None))
 }
 
 /// Runs a worker command (`ssr`, `route`, `rpc`, `eval`), starting the worker if needed
@@ -533,23 +652,72 @@ pub async fn call(root: &Path, cmd: &str, input: serde_json::Value, body: Vec<u8
     if !enabled() {
         return Err(WorkerError::Unavailable("disabled by COM_WORKER=0".to_string()));
     }
-    let guard = acquire(root).await?;
+    let mut guard = acquire(root).await?;
     let handle = guard.0.clone();
     let _permit = handle.limiter.acquire().await.map_err(|e| WorkerError::Failed(e.to_string()))?;
 
     let id = handle.next_id.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = oneshot::channel();
     handle.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, PendingEntry::Once(tx));
-    send_request(&handle, id, cmd, input, &body).await?;
+    guard.running(id, root, cmd, &input);
+    let answer = async {
+        send_request(&handle, id, cmd, input, &body).await?;
+        rx.await.map_err(|_| {
+            WorkerError::Failed(handle.exit_reason().unwrap_or_else(|| "worker exited while handling the request".to_string()))
+        })
+    };
 
-    match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
-        Ok(Ok(reply)) => Ok(reply),
-        Ok(Err(_)) => Err(WorkerError::Failed("worker exited while handling the request".to_string())),
+    match tokio::time::timeout(request_timeout(), answer).await {
+        Ok(result) => result,
         Err(_) => {
             handle.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            Err(WorkerError::Failed(format!("request timed out after {}s", REQUEST_TIMEOUT.as_secs())))
+            handle.replace_stuck().await;
+            Err(WorkerError::Failed(handle.exit_reason().unwrap_or_else(|| format!("request timed out after {}s", request_timeout().as_secs()))))
         }
     }
+}
+
+/// `REQUEST_TIMEOUT`, or `COM_WORKER_TIMEOUT` seconds
+fn request_timeout() -> Duration {
+    Duration::from_secs(env_number("COM_WORKER_TIMEOUT", REQUEST_TIMEOUT.as_secs()).max(1))
+}
+
+/// A streamed request has no time limit (a page may wait for an AI answer): as long as it has not ended,
+/// checks that the worker still runs
+fn watch_stream(handle: Arc<Handle>, id: u32) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(request_timeout()).await;
+            let waiting = handle.running.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id);
+            if !waiting || !handle.is_alive() || handle.replace_stuck().await {
+                return;
+            }
+        }
+    });
+}
+
+/// After an edit: when the worker is stuck in code that never ends, replaces it now instead of after
+/// `REQUEST_TIMEOUT`, so the corrected code runs. In the background; a worker without requests is left alone.
+pub fn replace_if_stuck(root: &Path) {
+    let slot = slot_for(root);
+    tokio::spawn(async move {
+        // Taken while a worker starts or drains: then there is nothing to replace
+        let Some(handle) = slot.try_lock().ok().and_then(|guard| guard.clone()) else { return };
+        if handle.watched.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        while let Some((_, _, waited)) = handle.requests().into_iter().next().filter(|_| handle.is_alive()) {
+            if waited >= STUCK_AFTER {
+                handle.replace_stuck().await;
+                break;
+            }
+            if handle.answers(PING_TIMEOUT).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        handle.watched.store(false, Ordering::SeqCst);
+    });
 }
 
 async fn send_request(handle: &Arc<Handle>, id: u32, cmd: &str, input: serde_json::Value, body: &[u8]) -> Result<(), WorkerError> {
@@ -566,7 +734,20 @@ async fn send_request(handle: &Arc<Handle>, id: u32, cmd: &str, input: serde_jso
 /// final `Reply`. The worker stays counted as busy (so a restart drains it) until the stream ends.
 pub struct WorkerStream {
     pub events: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
-    _guard: InflightGuard,
+    guard: InflightGuard,
+}
+
+impl WorkerStream {
+    /// The worker was killed because of another request, before or while it ran this one
+    pub fn blocked_by_another(&self) -> bool {
+        let stuck = self.guard.0.stuck.lock().unwrap_or_else(|e| e.into_inner());
+        stuck.as_ref().is_some_and(|(_, id)| id.is_some() && *id != self.guard.1)
+    }
+
+    /// Why the stream stopped without its `End`
+    pub fn exit_reason(&self) -> String {
+        self.guard.0.exit_reason().unwrap_or_else(|| "The server worker exited while rendering".to_string())
+    }
 }
 
 /// Runs a command whose output is streamed (`rsc`): see `WorkerStream`
@@ -574,13 +755,15 @@ pub async fn call_stream(root: &Path, cmd: &str, input: serde_json::Value, body:
     if !enabled() {
         return Err(WorkerError::Unavailable("disabled by COM_WORKER=0".to_string()));
     }
-    let guard = acquire(root).await?;
+    let mut guard = acquire(root).await?;
     let handle = guard.0.clone();
     let id = handle.next_id.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     handle.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, PendingEntry::Stream(tx));
+    guard.running(id, root, cmd, &input);
+    watch_stream(handle.clone(), id);
     send_request(&handle, id, cmd, input, &body).await?;
-    Ok(WorkerStream { events: rx, _guard: guard })
+    Ok(WorkerStream { events: rx, guard })
 }
 
 /// Restarts the project's worker so changed modules are re-imported; running requests finish first
@@ -791,6 +974,58 @@ mod tests {
         let next = super::run(&root, "1;").await.unwrap();
         assert!(next.success, "{}", next.stderr);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `while (true) {}` in server code: no other request is answered. A slow request that gives the
+    /// event loop back is left alone
+    #[tokio::test]
+    async fn a_worker_stuck_in_a_loop_is_replaced() {
+        if std::process::Command::new(crate::rpc::find_bun_bin()).arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("nata_stuck_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let slow = tokio::spawn({
+            let root = root.clone();
+            async move { super::run(&root, "await Bun.sleep(1500);").await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        let handle = super::acquire(&root).await.unwrap().0.clone();
+        assert!(!handle.replace_stuck().await);
+        let slow = slow.await.unwrap();
+        assert!(slow.success, "{}", slow.stderr);
+
+        // Long work that ends (a big file, a heavy query) is not a loop
+        let busy = tokio::spawn({
+            let root = root.clone();
+            async move { super::run(&root, "const end = Date.now() + 4000; while (Date.now() < end) {}").await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!handle.replace_stuck().await);
+        let busy = busy.await.unwrap();
+        assert!(busy.success, "{}", busy.stderr);
+
+        let stuck = tokio::spawn({
+            let root = root.clone();
+            async move { super::run(&root, "while (true) {}").await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(handle.replace_stuck().await);
+        let failed = stuck.await.unwrap();
+        assert!(!failed.success && failed.stderr.contains("chạy mãi không dừng"), "{}", failed.stderr);
+        let next = super::run(&root, "1;").await.unwrap();
+        assert!(next.success, "{}", next.stderr);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stuck_worker_blames_one_place_only_when_it_is_sure() {
+        let message = |labels: &[&str]| super::stuck_message(labels.iter().map(|l| l.to_string()).collect());
+        assert!(message(&["trang /a"]).starts_with("Đoạn code trong trang /a chạy mãi không dừng, "));
+        assert!(message(&["trang /a", "trang /a"]).starts_with("Đoạn code trong trang /a "));
+        assert!(message(&["app/api/ai/route.ts", "excel → read", "trang /"])
+            .starts_with("Có thể một trong những đoạn code này chạy mãi không dừng: app/api/ai/route.ts, excel → read hoặc trang /, "));
     }
 
     #[test]

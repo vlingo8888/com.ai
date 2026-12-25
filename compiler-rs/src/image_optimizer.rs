@@ -101,11 +101,13 @@ fn query_param(query: &str, name: &str) -> Option<String> {
     })
 }
 
-/// The file behind a local image URL: `public/` or a statically imported image
+/// The file behind a local image URL: `public/`, a statically imported image or an uploaded one
 fn local_source(root: &Path, url: &str) -> Option<PathBuf> {
     let path = url.split('?').next().unwrap_or(url);
     let candidate = match path.strip_prefix("/_nata/media/") {
         Some(rel) => root.join(rel),
+        // A picture kept by `upload()` of `core` in development
+        None if path.starts_with("/_nata/uploads/") => root.join(".nata/uploads").join(crate::router::types::percent_decode(&path["/_nata/uploads/".len()..])),
         None => root.join("public").join(path.trim_start_matches('/')),
     };
     let canonical = crate::rpc::canonicalize(&candidate).ok()?;

@@ -283,10 +283,31 @@ pub async fn project_stylesheet(root: &Path) -> Stylesheet {
 /// `<head>`; CSS Modules also export their local -> hashed class name map. The global Tailwind entry is
 /// already in the page, so importing it (e.g. `import "./globals.css"` in a layout) is a no-op.
 pub fn css_module_js(root: &Path, rel_path: &str) -> Result<String, String> {
+    let Some((css, exports)) = component_css(root, rel_path)? else {
+        return Ok("export default {};\n".to_string());
+    };
+    let id = serde_json::to_string(rel_path).unwrap_or_default();
+    Ok(format!(
+        "const __id = {id};\nconst __css = {css};\nif (typeof document !== \"undefined\") {{\n  let el = document.querySelector(`style[data-nata-css=\"${{__id}}\"]`);\n  if (!el) {{ el = document.createElement(\"style\"); el.setAttribute(\"data-nata-css\", __id); document.head.appendChild(el); }}\n  el.textContent = __css;\n}}\nexport default {exports};\n",
+        css = serde_json::to_string(&css).unwrap_or_default(),
+        exports = serde_json::to_string(&exports).unwrap_or_else(|_| "{}".to_string()),
+    ))
+}
+
+/// The CSS of a stylesheet imported by a component, and its class names for CSS Modules (`None`: the
+/// global Tailwind entry, already in the page)
+pub fn component_css(root: &Path, rel_path: &str) -> Result<Option<(String, serde_json::Map<String, serde_json::Value>)>, String> {
     // Package stylesheets (`/_nata/css/node_modules/<package>/x.css`) come from wherever the project's
     // packages are: node_modules, or the shared store
     let path = match rel_path.strip_prefix("node_modules/") {
-        Some(rest) if !rest.split('/').any(|s| s == "..") => crate::store::packages_dir(root).join(rest),
+        Some(rest) if !rest.split('/').any(|s| s == "..") => {
+            let path = crate::store::packages_dir(root).join(rest);
+            // `import "swiper/css"`: a name of the package's `exports`, not a file
+            match crate::resolver::oxc::resolvers(root).resolve_from_root(crate::resolver::Layer::Client, rest) {
+                Some(resolved) if !path.is_file() && resolved.path.extension().is_some_and(|e| e == "css") => resolved.path,
+                _ => path,
+            }
+        }
         _ => root.join(rel_path),
     };
     let canonical = crate::rpc::canonicalize(&path).map_err(|_| format!("CSS file not found: {rel_path}"))?;
@@ -297,17 +318,10 @@ pub fn css_module_js(root: &Path, rel_path: &str) -> Result<String, String> {
     let source = std::fs::read_to_string(&canonical).map_err(|e| e.to_string())?;
     let is_entry = find_entry(root).and_then(|e| crate::rpc::canonicalize(&e).ok()).as_deref() == Some(canonical.as_path());
     if is_entry || uses_tailwind_import(&source) {
-        return Ok("export default {};\n".to_string());
+        return Ok(None);
     }
 
-    let is_module = rel_path.ends_with(".module.css");
-    let (css, exports) = transform_css(&source, rel_path, is_module)?;
-    let id = serde_json::to_string(rel_path).unwrap_or_default();
-    Ok(format!(
-        "const __id = {id};\nconst __css = {css};\nif (typeof document !== \"undefined\") {{\n  let el = document.querySelector(`style[data-nata-css=\"${{__id}}\"]`);\n  if (!el) {{ el = document.createElement(\"style\"); el.setAttribute(\"data-nata-css\", __id); document.head.appendChild(el); }}\n  el.textContent = __css;\n}}\nexport default {exports};\n",
-        css = serde_json::to_string(&css).unwrap_or_default(),
-        exports = serde_json::to_string(&exports).unwrap_or_else(|_| "{}".to_string()),
-    ))
+    transform_css(&source, rel_path, rel_path.ends_with(".module.css")).map(Some)
 }
 
 /// Suffix for CSS Modules class names: FNV-1a of the project-relative path, as 8 hex digits. The SSR

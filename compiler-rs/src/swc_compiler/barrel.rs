@@ -19,7 +19,7 @@ use swc_core::common::{sync::Lrc, SourceMap, DUMMY_SP};
 use swc_core::ecma::ast::*;
 
 use super::module::{export_name, module_directive, module_exports, parse};
-use crate::resolver::oxc::{self, LayerResolvers};
+use crate::resolver::oxc::{self, LayerResolvers, ResolvedModule};
 use crate::resolver::Layer;
 
 /// Where a re-exported name comes from
@@ -32,6 +32,16 @@ enum Origin {
 }
 
 type Index = HashMap<String, Origin>;
+
+/// Stands for the package in imports of a name its complete export list does not have: a package that
+/// dropped an export (lucide-react 1.x and the brand icons). Type-only names look the same until the
+/// TypeScript transform removes them, so `replace_missing` comes after it
+const MISSING_PREFIX: &str = "nata-missing:";
+
+/// Whether the export list of a file can be read from it: an ES module, not a CommonJS file
+fn is_es_module(program: &Program) -> bool {
+    matches!(program, Program::Module(m) if m.body.iter().any(|item| matches!(item, ModuleItem::ModuleDecl(_))))
+}
 
 /// `export * from` chains followed below an entry
 const MAX_DEPTH: usize = 8;
@@ -144,7 +154,7 @@ fn build_index(resolvers: &LayerResolvers, layer: Layer, file: &Path, depth: usi
                 let program = parse(&cm, &source, &star.to_string_lossy()).ok()?;
                 let (names, has_star) = module_exports(&program);
                 // A module with its own `export *` and code: its full export list is unknown
-                if has_star {
+                if has_star || !is_es_module(&program) {
                     return None;
                 }
                 names.into_iter().map(|n| (n.clone(), Origin::Named(star.clone(), n))).collect()
@@ -222,11 +232,20 @@ pub fn optimize_imports(module: &mut Module, file: &Path, root: &Path, layer: La
             && !specifier.starts_with("@/")
             && !specifier.starts_with("~/")
             && import.specifiers.iter().any(|s| matches!(s, ImportSpecifier::Named(n) if !n.is_type_only));
+        let entry_index = |entry: Option<ResolvedModule>| {
+            entry
+                .filter(|entry| entry.in_node_modules && optimizable(root, &specifier, &entry.path))
+                .and_then(|entry| barrel_index(resolvers, layer, &entry.path, 0))
+        };
+        // Server Components: a CommonJS bundle of the whole package also runs its client code
+        // (`createContext`), so the package's ES module entry is tried next
         let index = candidate
-            .then(|| resolvers.resolve(layer, file, &specifier))
-            .flatten()
-            .filter(|entry| entry.in_node_modules && optimizable(root, &specifier, &entry.path))
-            .and_then(|entry| barrel_index(resolvers, layer, &entry.path, 0));
+            .then(|| {
+                entry_index(resolvers.resolve(layer, file, &specifier)).or_else(|| {
+                    (layer == Layer::Rsc).then(|| entry_index(resolvers.resolve_rsc_esm(file, &specifier))).flatten()
+                })
+            })
+            .flatten();
         let Some(index) = index else {
             body.push(ModuleItem::ModuleDecl(ModuleDecl::Import(import)));
             continue;
@@ -238,6 +257,13 @@ pub fn optimize_imports(module: &mut Module, file: &Path, root: &Path, layer: La
                 continue;
             };
             let name = named.imported.as_ref().map(export_name).unwrap_or_else(|| named.local.sym.to_string());
+            // On the server a component the package does not export stops the page (in the browser it renders
+            // nothing, see `soften_remote_named_imports`). Functions keep the error: `null` would hide it
+            let component = name.starts_with(|c: char| c.is_ascii_uppercase());
+            if layer != Layer::Client && component && !named.is_type_only && !index.contains_key(&name) {
+                body.push(import_decl(spec, &format!("{MISSING_PREFIX}{specifier}")));
+                continue;
+            }
             let target = match index.get(&name) {
                 Some(Origin::Named(origin, orig)) if !named.is_type_only => origin_specifier(layer, origin).map(|src| (src, orig)),
                 _ => None,
@@ -263,6 +289,42 @@ pub fn optimize_imports(module: &mut Module, file: &Path, root: &Path, layer: La
             import.specifiers = kept;
             body.push(ModuleItem::ModuleDecl(ModuleDecl::Import(import)));
         }
+    }
+    module.body = body;
+}
+
+/// Replaces the imports of missing names (`MISSING_PREFIX`) that are really used by components rendering
+/// nothing, with the same message as in the browser
+pub fn replace_missing(cm: &Lrc<SourceMap>, module: &mut Module) {
+    let mut body = Vec::with_capacity(module.body.len());
+    let mut missing = Vec::new();
+    for item in std::mem::take(&mut module.body) {
+        let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = &item else {
+            body.push(item);
+            continue;
+        };
+        let source = import.src.value.to_string_lossy();
+        let Some(package) = source.strip_prefix(MISSING_PREFIX) else {
+            body.push(item);
+            continue;
+        };
+        for spec in &import.specifiers {
+            let ImportSpecifier::Named(named) = spec else { continue };
+            let name = named.imported.as_ref().map(export_name).unwrap_or_else(|| named.local.sym.to_string());
+            missing.push((named.local.clone(), name, package.to_string()));
+        }
+    }
+    let at = body.iter().take_while(|item| matches!(item, ModuleItem::Stmt(Stmt::Expr(ExprStmt { expr, .. })) if matches!(&**expr, Expr::Lit(Lit::Str(_))))).count();
+    for (local, name, package) in missing {
+        let message = serde_json::to_string(&format!("[Com.AI.VN] \"{name}\" is not exported by {package} - rendering nothing in its place.")).unwrap();
+        let display = serde_json::to_string(&format!("Missing({name})")).unwrap();
+        let code = format!("const __missing = (console.warn({message}), Object.assign(() => null, {{ displayName: {display} }}));");
+        let mut items = super::module::parse_items(cm, &code);
+        // The name as the importing file knows it (the resolver has already marked it)
+        if let Some(ModuleItem::Stmt(Stmt::Decl(Decl::Var(var)))) = items.first_mut() {
+            var.decls[0].name = Pat::Ident(local.into());
+        }
+        body.splice(at..at, items);
     }
     module.body = body;
 }

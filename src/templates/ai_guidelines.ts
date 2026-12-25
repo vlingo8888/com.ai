@@ -1,5 +1,55 @@
 import { existsSync, readFileSync, rmSync, rmdirSync } from "fs";
 import { join } from "path";
+import { SERVER_PACKAGES } from "../core/server-code";
+
+const packageList = (names: string[]) => `only ${names.map((name) => `\`${name}\``).join(", ")} exist there.`;
+const AI_PACKAGES = ["openai", "@anthropic-ai/sdk", "@google/genai"];
+const PACKAGE_LIMITS = `${packageList(SERVER_PACKAGES)} Call other services (Stripe, email) with \`fetch\`. AI: use one of the last three on the server, never in a page. A function has 15 seconds to answer: for a chat or a long text, return a streamed \`Response\` from \`app/api/<name>/route.ts\`.`;
+const SERVER_PACKAGE_RULE = `npm packages in server code: ${PACKAGE_LIMITS}`;
+
+const SECRETS_RULE =
+  "Secret keys: read them with `process.env.NAME` in server code only. Never hard-code a key or ask for it in chat. `.env` files are for the preview on this computer; the user adds each key to the app's secrets before publishing.";
+
+/**
+ * Parts of the guide that were wrong or missing in earlier versions: [old, new]. AGENTS.md of an existing
+ * project is kept as it is (the user may have edited it), only these exact texts are replaced.
+ */
+const GUIDE_FIXES: Array<[string, string]> = [
+  [
+    `├── .env                  # Environment configuration (DATABASE_URL, etc.)`,
+    `├── .env                  # Preview on this computer only (see 2.E)`,
+  ],
+  [`import { db, sql, HttpError, cookies, upload, auth } from "core";`, `import { db, sql, HttpError, upload, auth } from "core";`],
+  [
+    `### C. Server-side Cookies (\`cookies\`)
+\`\`\`typescript
+import { cookies } from "core";`,
+    `### C. Server-side Cookies (\`cookies\`)
+\`\`\`typescript
+import { cookies } from "next/headers"; // not from "core"`,
+  ],
+  [
+    `const result = await upload(file, { folder: "news_thumbnails" });
+// result = { url: "https://...", key: "news_thumbnails/...", size: 1024 }
+\`\`\`
+`,
+    `const result = await upload(file, { path: "news_thumbnails" });
+// result = { url: "https://...", key: "news_thumbnails/...", size: 1024 }
+\`\`\`
+Files uploaded in the preview stay on this computer: their URLs do not work in the published app. Images that belong to the app go in \`public/\`.
+Sending a form or a file from a page to a function: pass a \`FormData\`, or the file as its own argument (\`save(data, file)\`). In one object that also holds a \`File\`, the other values arrive as text and a list of one file arrives as that file.
+
+### E. What a published app does not do (the preview hides it)
+- **Pages run in the visitor's browser.** Server code works only in \`modules/\` and \`functions/\`, webhooks in \`app/api/**/route.ts\`. Never put a \`"use server"\` file anywhere else.
+- **\`middleware.ts\` and \`proxy.ts\` do not run.** Check the user's permission inside every server function.
+- **\`process.env\` is empty in pages**, except \`NEXT_PUBLIC_*\`. ${SECRETS_RULE}
+- **${SERVER_PACKAGE_RULE.replace(":", ":**")}
+- **\`auth()\` is the platform account**, always an admin in the preview and 401 for visitors. Customers and staff of the app need their own login: a session kept with \`cookies\`.
+`,
+  ],
+  // Before the AI packages were on the server
+  [`${packageList(SERVER_PACKAGES.filter((name) => !AI_PACKAGES.includes(name)))} Call other services (OpenAI, Stripe, email) with \`fetch\`.`, PACKAGE_LIMITS],
+];
 
 /**
  * Generates AGENTS.md documentation for AI coding assistants (Antigravity, Cursor, Copilot, Claude)
@@ -64,7 +114,7 @@ The codebase is strictly separated into **4 architectural layers**:
 │   └── ui/               # Generic reusable components (Button, Dialog, Input, Table, DatePicker)
 ├── lib/                  # Shared utilities (cn, date formatters, math helpers)
 ├── public/               # Static assets (images, icons, fonts)
-├── .env                  # Environment configuration (DATABASE_URL, etc.)
+${GUIDE_FIXES[0][1]}
 └── AGENTS.md             # This AI architecture & coding guide
 \`\`\`
 
@@ -75,7 +125,7 @@ The codebase is strictly separated into **4 architectural layers**:
 The project provides a built-in, type-safe \`core\` backend module. Always import server utilities from \`"core"\`:
 
 \`\`\`typescript
-import { db, sql, HttpError, cookies, upload, auth } from "core";
+${GUIDE_FIXES[1][1]}
 \`\`\`
 
 ### A. Database Queries with Kysely (\`db\`)
@@ -135,9 +185,7 @@ if (isDuplicate) throw HttpError.conflict("Slug already exists");
 if (invalidInput) throw HttpError.badRequest("Validation failed");
 \`\`\`
 
-### C. Server-side Cookies (\`cookies\`)
-\`\`\`typescript
-import { cookies } from "core";
+${GUIDE_FIXES[2][1]}
 
 const cookieStore = await cookies();
 const token = cookieStore.get("session_token")?.value;
@@ -149,10 +197,7 @@ cookieStore.delete("session_token");
 \`\`\`typescript
 import { upload } from "core";
 
-const result = await upload(file, { folder: "news_thumbnails" });
-// result = { url: "https://...", key: "news_thumbnails/...", size: 1024 }
-\`\`\`
-
+${GUIDE_FIXES[3][1]}
 ---
 
 <!-- DATABASE_SCHEMA_START -->
@@ -528,7 +573,8 @@ export function currentAgentsGuide(projectDir: string, projectName: string, view
     return { content: existing.startsWith(FLUTTER_GUIDE_TITLE) ? existing : generateFlutterAgentsGuide(projectName, viewId), flutter: true };
   }
   const current = existing.includes("CRITICAL INVIOLABLE MANDATES") && existing.includes("@pglite/core");
-  return { content: current ? existing : generateAgentsGuide(projectName, viewId), flutter: false };
+  const fixed = GUIDE_FIXES.reduce((text, [before, after]) => text.replace(before, () => after), existing);
+  return { content: current ? fixed : generateAgentsGuide(projectName, viewId), flutter: false };
 }
 
 /**
@@ -656,6 +702,8 @@ const modules: Record<string, Record<string, unknown>> = { hello, todos };
 
 - **Everything exported from a listed module's \`index.ts\` can be called by anyone who can reach the server.** Export only what the app needs, validate every argument, and throw \`HttpError.badRequest(...)\` / \`HttpError.notFound(...)\` for bad input: the message reaches the app.
 - Arguments and results are JSON: plain objects, arrays, strings, numbers, booleans, null. Dates travel as ISO strings.
+- ${SERVER_PACKAGE_RULE}
+- ${SECRETS_RULE}
 - Tests: \`com test\` runs \`*.test.ts\` on an in-memory PostgreSQL loaded from \`schema.sql\`. Import the use case and call it; do not mock the database.
 
 ## 3. Flutter UI (\`lib/\`)

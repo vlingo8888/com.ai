@@ -111,8 +111,24 @@ pub fn in_store(path: &Path) -> bool {
 /// `bun add` used to); `None` when the CLI is unknown (`COM_CLI`, set by `com dev`): its `.ts`
 /// entry, run by Bun, or the standalone `com` executable, run as is
 pub fn add_command(root: &Path, specs: &[&str], dev: bool) -> Option<crate::platform::process::Command> {
+    let mut cmd = cli_command()?;
+    cmd.arg("pkg").arg("add").args(specs).arg("--dir").arg(root);
+    if dev {
+        cmd.arg("-D");
+    }
+    Some(cmd)
+}
+
+/// `com pkg install`: links what package.json declares, at the versions it declares
+pub fn install_command(root: &Path) -> Option<crate::platform::process::Command> {
+    let mut cmd = cli_command()?;
+    cmd.arg("pkg").arg("install").arg("--dir").arg(root);
+    Some(cmd)
+}
+
+fn cli_command() -> Option<crate::platform::process::Command> {
     let cli = std::env::var("COM_CLI").ok().filter(|p| Path::new(p).is_file())?;
-    let mut cmd = if cli_is_script(&cli) {
+    let cmd = if cli_is_script(&cli) {
         let mut cmd = crate::rpc::bun_command();
         cmd.arg(cli);
         cmd
@@ -122,10 +138,6 @@ pub fn add_command(root: &Path, specs: &[&str], dev: bool) -> Option<crate::plat
         cmd.env_remove("BUN_BE_BUN");
         cmd
     };
-    cmd.arg("pkg").arg("add").args(specs).arg("--dir").arg(root);
-    if dev {
-        cmd.arg("-D");
-    }
     Some(cmd)
 }
 

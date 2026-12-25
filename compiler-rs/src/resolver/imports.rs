@@ -266,202 +266,156 @@ impl ImportResolver {
 
         format!(
             r#"
-export const {local} = new Proxy(function() {{}}, {{
+export const {local} = new Proxy(Object.assign(function() {{}}, {{
+  __nataCall: async (action, args) => {{
+    const cookieHeader = (() => {{
+      try {{
+        const map = new Map();
+        if (typeof document !== "undefined" && document.cookie) {{
+          for (const pair of document.cookie.split(";")) {{
+            const idx = pair.indexOf("=");
+            if (idx !== -1) {{
+              const k = decodeURIComponent(pair.slice(0, idx).trim());
+              const v = decodeURIComponent(pair.slice(idx + 1).trim());
+              if (k) map.set(k, v);
+            }}
+          }}
+        }}
+        if (typeof localStorage !== "undefined") {{
+          for (const key of ["token", "auth_token", "accessToken", "jwt", "session"]) {{
+            const val = localStorage.getItem(key);
+            if (val && !map.has(key)) map.set(key, val);
+          }}
+        }}
+        return Array.from(map.entries()).map(([k, v]) => `${{encodeURIComponent(k)}}=${{encodeURIComponent(v)}}`).join("; ");
+      }} catch {{ return ""; }}
+    }})();
+
+    // JSON has no FormData, File or Blob (they become an empty object): with one in the arguments the
+    // call is a form, its field `__nata` the arguments with what stands for them (see rpc_runtime.ts).
+    // Exception: one argument that is an object with a file, or a list with a file, directly in it. A published
+    // app sends it as plain form fields (`fileForm` in publisher-static-rs/runtime/api.ts, older apps rely on
+    // it), so the function gets the same here: fields that are null or undefined are left out, the others are
+    // text (objects and lists as JSON, lines ending in \r\n), and a list with one file is that file.
+    const form = (() => {{
+      const parts = [];
+      let found = false;
+      const isFile = (v) => typeof Blob !== "undefined" && v instanceof Blob;
+      const asFields = (arg) => {{
+        if (!arg || typeof arg !== "object" || Array.isArray(arg) || isFile(arg) || (typeof FormData !== "undefined" && arg instanceof FormData)) return arg;
+        const entries = Object.entries(arg);
+        if (!entries.some(([, v]) => isFile(v) || (Array.isArray(v) && v.some(isFile)))) return arg;
+        const field = (v) => {{
+          if (isFile(v)) return v.name ? v : new File([v], "file", {{ type: v.type }});
+          return typeof v === "object" ? JSON.stringify(v) : String(v).replace(/\r\n?|\n/g, "\r\n");
+        }};
+        return Object.fromEntries(entries.filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => {{
+          if (!Array.isArray(v) || !v.some(isFile)) return [k, field(v)];
+          const list = v.filter((item) => item !== undefined && item !== null).map(field);
+          return [k, list.length === 1 ? list[0] : list];
+        }}));
+      }};
+      const pack = (value, depth) => {{
+        if (typeof FormData !== "undefined" && value instanceof FormData) {{
+          found = true;
+          return {{ __nataForm: Array.from(value.entries()).map(([k, v]) => [k, pack(v, depth)]) }};
+        }}
+        if (typeof Blob !== "undefined" && value instanceof Blob) {{
+          found = true;
+          return {{ __nataPart: parts.push(value) - 1, blob: typeof File === "undefined" || !(value instanceof File) }};
+        }}
+        if (depth > 8 || !value || typeof value !== "object" || typeof value.toJSON === "function") return value;
+        if (Array.isArray(value)) return value.map((v) => pack(v, depth + 1));
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) return value;
+        return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, pack(v, depth + 1)]));
+      }};
+      const packed = (args.length === 1 ? [asFields(args[0])] : args).map((v) => pack(v, 0));
+      if (!found) return null;
+      const data = new FormData();
+      data.append("__nata", JSON.stringify(packed));
+      parts.forEach((part, i) => data.append("part" + i, part));
+      return data;
+    }})();
+
+    const _nataBackend = (typeof window !== "undefined" && (window.__COM_BACKEND_URL__ || window.__NATA_BACKEND_URL__)) || "";
+    const res = await fetch((_nataBackend ? _nataBackend.replace(/\/$/, "") : "") + "/_nata/rpc", {{
+      method: "POST",
+      headers: {{
+        ...(form ? {{ "x-nata-rpc": encodeURIComponent(JSON.stringify({{ module: "{module_path}", action }})) }} : {{ "Content-Type": "application/json" }}),
+        ...(cookieHeader ? {{ "x-nata-cookies": cookieHeader }} : {{}})
+      }},
+      credentials: "same-origin",
+      body: form || JSON.stringify({{
+        module: "{module_path}",
+        action,
+        args: args,
+        cookies: cookieHeader || undefined
+      }})
+    }});
+
+    const setCookiesHeader = res.headers.get("x-nata-set-cookies");
+    if (setCookiesHeader && typeof document !== "undefined") {{
+      try {{
+        const list = JSON.parse(setCookiesHeader);
+        if (Array.isArray(list)) {{
+          for (const c of list) {{
+            if (!c || !c.name) continue;
+            if (c.deleted || c.maxAge === 0) {{
+              document.cookie = `${{encodeURIComponent(c.name)}}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+              if (typeof localStorage !== "undefined") {{
+                try {{ localStorage.removeItem(c.name); }} catch {{}}
+              }}
+            }} else {{
+              let cookieStr = `${{encodeURIComponent(c.name)}}=${{encodeURIComponent(c.value || "")}}`;
+              cookieStr += `; Path=${{c.path || "/"}}`;
+              if (c.maxAge !== undefined && c.maxAge !== null) cookieStr += `; Max-Age=${{c.maxAge}}`;
+              if (c.expires) {{
+                const expDate = new Date(c.expires);
+                if (!isNaN(expDate.getTime())) {{
+                  cookieStr += `; Expires=${{expDate.toUTCString()}}`;
+                }}
+              }}
+              if (c.domain) cookieStr += `; Domain=${{c.domain}}`;
+              if (c.secure && typeof location !== "undefined" && location.protocol === "https:") cookieStr += "; Secure";
+              if (c.sameSite) cookieStr += `; SameSite=${{c.sameSite}}`;
+              else cookieStr += "; SameSite=Lax";
+              document.cookie = cookieStr;
+              if (typeof localStorage !== "undefined" && c.value) {{
+                try {{ localStorage.setItem(c.name, c.value); }} catch {{}}
+              }}
+            }}
+          }}
+        }}
+      }} catch {{}}
+    }}
+
+    if (!res.ok) {{
+      const err = await res.json().catch(() => ({{ error: res.statusText }}));
+      throw new Error(err.error || "RPC Call failed: " + res.statusText);
+    }}
+    const jsonRes = await res.json();
+    if (jsonRes && typeof jsonRes === "object") {{
+      const tok = jsonRes.token || jsonRes.accessToken || jsonRes.jwt;
+      if (typeof tok === "string" && tok) {{
+        try {{
+          if (typeof localStorage !== "undefined") localStorage.setItem("token", tok);
+          if (typeof document !== "undefined") {{
+            document.cookie = `token=${{encodeURIComponent(tok)}}; Path=/; Max-Age=604800; SameSite=Lax`;
+          }}
+        }} catch {{}}
+      }}
+    }}
+    return jsonRes;
+  }}
+}}), {{
   get: (target, prop) => {{
     if (prop === "then" || prop === Symbol.toStringTag || typeof prop === "symbol") {{
       return undefined;
     }}
-    return async (...args) => {{
-      const cookieHeader = (() => {{
-        try {{
-          const map = new Map();
-          if (typeof document !== "undefined" && document.cookie) {{
-            for (const pair of document.cookie.split(";")) {{
-              const idx = pair.indexOf("=");
-              if (idx !== -1) {{
-                const k = decodeURIComponent(pair.slice(0, idx).trim());
-                const v = decodeURIComponent(pair.slice(idx + 1).trim());
-                if (k) map.set(k, v);
-              }}
-            }}
-          }}
-          if (typeof localStorage !== "undefined") {{
-            for (const key of ["token", "auth_token", "accessToken", "jwt", "session"]) {{
-              const val = localStorage.getItem(key);
-              if (val && !map.has(key)) map.set(key, val);
-            }}
-          }}
-          return Array.from(map.entries()).map(([k, v]) => `${{encodeURIComponent(k)}}=${{encodeURIComponent(v)}}`).join("; ");
-        }} catch {{ return ""; }}
-      }})();
-
-      const _nataBackend = (typeof window !== "undefined" && (window.__COM_BACKEND_URL__ || window.__NATA_BACKEND_URL__)) || "";
-      const res = await fetch((_nataBackend ? _nataBackend.replace(/\/$/, "") : "") + "/_nata/rpc", {{
-        method: "POST",
-        headers: {{
-          "Content-Type": "application/json",
-          ...(cookieHeader ? {{ "x-nata-cookies": cookieHeader }} : {{}})
-        }},
-        credentials: "same-origin",
-        body: JSON.stringify({{
-          module: "{module_path}",
-          action: String(prop),
-          args: args,
-          cookies: cookieHeader || undefined
-        }})
-      }});
-
-      const setCookiesHeader = res.headers.get("x-nata-set-cookies");
-      if (setCookiesHeader && typeof document !== "undefined") {{
-        try {{
-          const list = JSON.parse(setCookiesHeader);
-          if (Array.isArray(list)) {{
-            for (const c of list) {{
-              if (!c || !c.name) continue;
-              if (c.deleted || c.maxAge === 0) {{
-                document.cookie = `${{encodeURIComponent(c.name)}}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
-                if (typeof localStorage !== "undefined") {{
-                  try {{ localStorage.removeItem(c.name); }} catch {{}}
-                }}
-              }} else {{
-                let cookieStr = `${{encodeURIComponent(c.name)}}=${{encodeURIComponent(c.value || "")}}`;
-                cookieStr += `; Path=${{c.path || "/"}}`;
-                if (c.maxAge !== undefined && c.maxAge !== null) cookieStr += `; Max-Age=${{c.maxAge}}`;
-                if (c.expires) {{
-                  const expDate = new Date(c.expires);
-                  if (!isNaN(expDate.getTime())) {{
-                    cookieStr += `; Expires=${{expDate.toUTCString()}}`;
-                  }}
-                }}
-                if (c.domain) cookieStr += `; Domain=${{c.domain}}`;
-                if (c.secure && typeof location !== "undefined" && location.protocol === "https:") cookieStr += "; Secure";
-                if (c.sameSite) cookieStr += `; SameSite=${{c.sameSite}}`;
-                else cookieStr += "; SameSite=Lax";
-                document.cookie = cookieStr;
-                if (typeof localStorage !== "undefined" && c.value) {{
-                  try {{ localStorage.setItem(c.name, c.value); }} catch {{}}
-                }}
-              }}
-            }}
-          }}
-        }} catch {{}}
-      }}
-
-      if (!res.ok) {{
-        const err = await res.json().catch(() => ({{ error: res.statusText }}));
-        throw new Error(err.error || "RPC Call failed: " + res.statusText);
-      }}
-      const jsonRes = await res.json();
-      if (jsonRes && typeof jsonRes === "object") {{
-        const tok = jsonRes.token || jsonRes.accessToken || jsonRes.jwt;
-        if (typeof tok === "string" && tok) {{
-          try {{
-            if (typeof localStorage !== "undefined") localStorage.setItem("token", tok);
-            if (typeof document !== "undefined") {{
-              document.cookie = `token=${{encodeURIComponent(tok)}}; Path=/; Max-Age=604800; SameSite=Lax`;
-            }}
-          }} catch {{}}
-        }}
-      }}
-      return jsonRes;
-    }};
+    return (...args) => target.__nataCall(String(prop), args);
   }},
-  apply: (target, thisArg, args) => {{
-    return (async () => {{
-      const cookieHeader = (() => {{
-        try {{
-          const map = new Map();
-          if (typeof document !== "undefined" && document.cookie) {{
-            for (const pair of document.cookie.split(";")) {{
-              const idx = pair.indexOf("=");
-              if (idx !== -1) {{
-                const k = decodeURIComponent(pair.slice(0, idx).trim());
-                const v = decodeURIComponent(pair.slice(idx + 1).trim());
-                if (k) map.set(k, v);
-              }}
-            }}
-          }}
-          if (typeof localStorage !== "undefined") {{
-            for (const key of ["token", "auth_token", "accessToken", "jwt", "session"]) {{
-              const val = localStorage.getItem(key);
-              if (val && !map.has(key)) map.set(key, val);
-            }}
-          }}
-          return Array.from(map.entries()).map(([k, v]) => `${{encodeURIComponent(k)}}=${{encodeURIComponent(v)}}`).join("; ");
-        }} catch {{ return ""; }}
-      }})();
-
-      const _nataBackend = (typeof window !== "undefined" && (window.__COM_BACKEND_URL__ || window.__NATA_BACKEND_URL__)) || "";
-      const res = await fetch((_nataBackend ? _nataBackend.replace(/\/$/, "") : "") + "/_nata/rpc", {{
-        method: "POST",
-        headers: {{
-          "Content-Type": "application/json",
-          ...(cookieHeader ? {{ "x-nata-cookies": cookieHeader }} : {{}})
-        }},
-        credentials: "same-origin",
-        body: JSON.stringify({{
-          module: "{module_path}",
-          action: "{action}",
-          args: args,
-          cookies: cookieHeader || undefined
-        }})
-      }});
-
-      const setCookiesHeader = res.headers.get("x-nata-set-cookies");
-      if (setCookiesHeader && typeof document !== "undefined") {{
-        try {{
-          const list = JSON.parse(setCookiesHeader);
-          if (Array.isArray(list)) {{
-            for (const c of list) {{
-              if (!c || !c.name) continue;
-              if (c.deleted || c.maxAge === 0) {{
-                document.cookie = `${{encodeURIComponent(c.name)}}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
-                if (typeof localStorage !== "undefined") {{
-                  try {{ localStorage.removeItem(c.name); }} catch {{}}
-                }}
-              }} else {{
-                let cookieStr = `${{encodeURIComponent(c.name)}}=${{encodeURIComponent(c.value || "")}}`;
-                cookieStr += `; Path=${{c.path || "/"}}`;
-                if (c.maxAge !== undefined && c.maxAge !== null) cookieStr += `; Max-Age=${{c.maxAge}}`;
-                if (c.expires) {{
-                  const expDate = new Date(c.expires);
-                  if (!isNaN(expDate.getTime())) {{
-                    cookieStr += `; Expires=${{expDate.toUTCString()}}`;
-                  }}
-                }}
-                if (c.domain) cookieStr += `; Domain=${{c.domain}}`;
-                if (c.secure && typeof location !== "undefined" && location.protocol === "https:") cookieStr += "; Secure";
-                if (c.sameSite) cookieStr += `; SameSite=${{c.sameSite}}`;
-                else cookieStr += "; SameSite=Lax";
-                document.cookie = cookieStr;
-                if (typeof localStorage !== "undefined" && c.value) {{
-                  try {{ localStorage.setItem(c.name, c.value); }} catch {{}}
-                }}
-              }}
-            }}
-          }}
-        }} catch {{}}
-      }}
-
-      if (!res.ok) {{
-        const err = await res.json().catch(() => ({{ error: res.statusText }}));
-        throw new Error(err.error || "RPC Call failed: " + res.statusText);
-      }}
-      const jsonRes = await res.json();
-      if (jsonRes && typeof jsonRes === "object") {{
-        const tok = jsonRes.token || jsonRes.accessToken || jsonRes.jwt;
-        if (typeof tok === "string" && tok) {{
-          try {{
-            if (typeof localStorage !== "undefined") localStorage.setItem("token", tok);
-            if (typeof document !== "undefined") {{
-              document.cookie = `token=${{encodeURIComponent(tok)}}; Path=/; Max-Age=604800; SameSite=Lax`;
-            }}
-          }} catch {{}}
-        }}
-      }}
-      return jsonRes;
-    }})();
-  }}
+  apply: (target, thisArg, args) => target.__nataCall("{action}", args)
 }});
 "#
         )

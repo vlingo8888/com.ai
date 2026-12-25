@@ -437,25 +437,70 @@ export default {
 `;
 }
 
-/**
- * Ensures that the project has the canonical runtime environment:
- * - `.nata/core.ts`
- * - `.nata/headers.ts`
- * - `node_modules/core/package.json`, `index.js`, `index.d.ts`
- * - `node_modules/next/headers`, `navigation`
- */
-export function ensureRuntimeEnvironment(projectDir: string) {
-  const nataDir = join(projectDir, ".nata");
-  if (!existsSync(nataDir)) {
-    mkdirSync(nataDir, { recursive: true });
+const HAS_CORE_INDEX = ["index.ts", "index.tsx", "index.js"];
+
+/** The engine wrote its own runtime (`com dev`): files with more in them, which a running preview is using */
+const hasEngineRuntime = (projectDir: string) => existsSync(join(projectDir, ".nata", "next", "headers.ts"));
+
+/** `compilerOptions` of the project's tsconfig.json (comments and trailing commas allowed) */
+function tsconfigOptions(projectDir: string): { baseUrl?: string; paths?: Record<string, string[]> } {
+  try {
+    return (Bun as any).JSONC.parse(readFileSync(join(projectDir, "tsconfig.json"), "utf-8"))?.compilerOptions ?? {};
+  } catch {
+    return {};
   }
+}
 
-  // 1. Write .nata/core.ts
-  const coreTsPath = join(nataDir, "core.ts");
-  writeFileSync(coreTsPath, generateCoreRuntimeCode());
+/**
+ * The runtime for `com test`, next to the one of a running preview instead of over it: replacing `.nata/core.ts`
+ * and `headers.ts` made logins in the preview lose their cookies. Returns the tsconfig that maps `core` and
+ * `next/headers` to it, for `bun test --tsconfig-override`; null when the project maps `core` to code of its own.
+ */
+export function ensureTestRuntime(projectDir: string): string | null {
+  const options = tsconfigOptions(projectDir);
+  const ownCore = HAS_CORE_INDEX.some((f) => existsSync(join(projectDir, "core", f)));
+  if (ownCore && !options.paths?.core?.some((p) => p.includes(".nata/core"))) {
+    ensureRuntimeEnvironment(projectDir, true);
+    return null;
+  }
+  ensureRuntimeEnvironment(projectDir);
+  const testDir = join(projectDir, ".nata", "test");
+  mkdirSync(testDir, { recursive: true });
+  writeFileSync(join(testDir, "core.ts"), generateCoreRuntimeCode());
+  writeFileSync(join(testDir, "headers.ts"), HEADERS_TS);
+  // `extends` does not merge `paths`: the project's own are repeated, relative to the same folder
+  const base = join(projectDir, options.baseUrl ?? ".");
+  const from = (path: string) => {
+    const rel = relative(base, path).split(sep).join("/");
+    return rel.startsWith(".") && !rel.startsWith("..") ? `./${rel}` : rel;
+  };
+  const hasTsconfig = existsSync(join(projectDir, "tsconfig.json"));
+  const tsconfig = join(testDir, "tsconfig.json");
+  writeFileSync(
+    tsconfig,
+    JSON.stringify(
+      {
+        ...(hasTsconfig ? { extends: "../../tsconfig.json" } : {}),
+        compilerOptions: {
+          ...(hasTsconfig ? {} : { jsx: "react-jsx" }),
+          baseUrl: relative(testDir, base).split(sep).join("/"),
+          paths: {
+            "@/*": ["./*"],
+            "~/*": ["./*"],
+            ...options.paths,
+            core: [from(join(testDir, "core.ts"))],
+            "next/headers": [from(join(testDir, "headers.ts"))],
+          },
+        },
+      },
+      null,
+      2
+    )
+  );
+  return tsconfig;
+}
 
-  // 2. Write .nata/headers.ts
-  const headersTs = `export class CookieStore {
+const HEADERS_TS = `export class CookieStore {
   private store: Map<string, any> = (globalThis as any).__NATA_COOKIES__ || ((globalThis as any).__NATA_COOKIES__ = new Map<string, any>());
   get(name: string) {
     const val = this.store.get(name);
@@ -476,11 +521,34 @@ export async function cookies() { return new CookieStore(); }
 export async function headers() { return new Headers(); }
 export async function draftMode() { return { isEnabled: false, enable() {}, disable() {} }; }
 `;
-  writeFileSync(join(nataDir, "headers.ts"), headersTs);
+
+/**
+ * Ensures that the project has the canonical runtime environment:
+ * - `.nata/core.ts`
+ * - `.nata/headers.ts`
+ * - `node_modules/core/package.json`, `index.js`, `index.d.ts`
+ * - `node_modules/next/headers`, `navigation`
+ *
+ * What the engine wrote (`com dev`) stays, unless `overwrite`.
+ */
+export function ensureRuntimeEnvironment(projectDir: string, overwrite = false) {
+  const nataDir = join(projectDir, ".nata");
+  if (!existsSync(nataDir)) {
+    mkdirSync(nataDir, { recursive: true });
+  }
+
+  // 1. Write .nata/core.ts
+  const coreTsPath = join(nataDir, "core.ts");
+  const write = overwrite || !hasEngineRuntime(projectDir);
+  if (write || !existsSync(coreTsPath)) writeFileSync(coreTsPath, generateCoreRuntimeCode());
+
+  // 2. Write .nata/headers.ts
+  const headersPath = join(nataDir, "headers.ts");
+  if (write || !existsSync(headersPath)) writeFileSync(headersPath, HEADERS_TS);
 
   // 3. Write the `core` package (node_modules/core, or among the store links), unless the project has
   // its own core/ (comx builds map it in tsconfig)
-  if (["index.ts", "index.tsx", "index.js"].some((f) => existsSync(join(projectDir, "core", f)))) return;
+  if (HAS_CORE_INDEX.some((f) => existsSync(join(projectDir, "core", f)))) return;
   const nmCore = join(packagesDir(projectDir), "core");
   // Never write through a link into the shared store
   try {

@@ -23,6 +23,8 @@ pub struct LayerResolvers {
     rsc_require: Resolver,
     /// `require()` inside CommonJS files of the SSR layer
     ssr_require: Resolver,
+    /// ES module entries of packages whose `node` entry is CommonJS (barrel imports)
+    rsc_esm: Resolver,
 }
 
 /// A specifier resolved to a file on disk
@@ -55,6 +57,11 @@ pub fn invalidate(root: &Path) {
 }
 
 impl LayerResolvers {
+    /// Resolvers that remember nothing yet, for files that have just been created
+    pub fn fresh(root: &Path) -> Self {
+        Self::new(root)
+    }
+
     fn new(root: &Path) -> Self {
         let has_tsconfig = root.join("tsconfig.json").is_file() || root.join("jsconfig.json").is_file();
         let path_str = |p: PathBuf| p.to_string_lossy().to_string();
@@ -136,7 +143,9 @@ impl LayerResolvers {
             client.clone_with_options(with(&["react-server", "node", "require", "default"], &["main"], false));
         let ssr_require = client.clone_with_options(with(&["node", "require", "default"], &["main"], false));
 
-        Self { root: root.to_path_buf(), client, ssr, rsc, rsc_require, ssr_require }
+        let rsc_esm = client.clone_with_options(with(&["react-server", "import", "module", "default"], &["module", "main"], false));
+
+        Self { root: root.to_path_buf(), client, ssr, rsc, rsc_require, ssr_require, rsc_esm }
     }
 
     pub fn root(&self) -> &Path {
@@ -156,6 +165,12 @@ impl LayerResolvers {
     /// directory, applies the tsconfig that includes it.
     pub fn resolve(&self, layer: Layer, importer: &Path, specifier: &str) -> Option<ResolvedModule> {
         Self::finish(self.for_layer(layer).resolve_file(importer, specifier).ok()?.into_path_buf())
+    }
+
+    /// Resolves `specifier` in the react-server layer to the package's ES module entry, ignoring its
+    /// `node` condition (lucide-react 1.x puts its CommonJS bundle there, before `import`)
+    pub fn resolve_rsc_esm(&self, importer: &Path, specifier: &str) -> Option<ResolvedModule> {
+        Self::finish(self.rsc_esm.resolve_file(importer, specifier).ok()?.into_path_buf())
     }
 
     /// Resolves a CommonJS `require(specifier)` of the react-server layer

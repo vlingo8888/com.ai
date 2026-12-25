@@ -59,6 +59,7 @@ function printHelp() {
     ${colors.yellow}--json${colors.reset}                 Output results in JSON format (for AI parsing)
     ${colors.yellow}--token${colors.reset}      ${colors.darkGray}<token>${colors.reset}    Pass an access token manually
     ${colors.yellow}--force, -f${colors.reset}            Overwrite existing non-empty directory on clone
+    ${colors.yellow}--remove-public${colors.reset} ${colors.darkGray}<path>${colors.reset} publish: take this file of public/ off the site (repeatable)
     ${colors.yellow}--install${colors.reset}              Explicitly install local node_modules (optional; default is ESM zero-install)
     ${colors.yellow}-h, --help${colors.reset}                 Show this help message
     ${colors.yellow}-v, --version${colors.reset}              Show CLI version
@@ -618,6 +619,7 @@ async function main() {
       let token: string | undefined;
       let domain: string | undefined;
       let skipSave = false;
+      const removePublic: string[] = [];
 
       for (let i = 1; i < args.length; i++) {
         if ((args[i] === "--dir" || args[i] === "-d") && args[i + 1]) {
@@ -632,10 +634,17 @@ async function main() {
           domain = args[++i];
         } else if (args[i] === "--skip-save") {
           skipSave = true;
+        } else if (args[i] === "--remove-public") {
+          const path = args[++i];
+          if (!path || path.startsWith("--")) {
+            logger.error("Missing the file after --remove-public", "Usage: com publish --remove-public <path inside public/>\n    Example: com publish --remove-public img/a.png");
+            process.exit(1);
+          }
+          removePublic.push(path);
         }
       }
 
-      await (await import("../src/commands/publish")).publishCommand({ dir, api, token, viewId, domain, skipSave });
+      await (await import("../src/commands/publish")).publishCommand({ dir, api, token, viewId, domain, skipSave, removePublic });
       break;
     }
 

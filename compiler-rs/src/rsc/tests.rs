@@ -67,3 +67,12 @@ fn rsc_003_client_references_inside_packages_resolve_by_file() {
         || crate::framework_react::active_modules_dir(&root).is_none());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rsc_error_page_keeps_what_the_studio_reads() {
+    // The Studio reads the title and `body > h1 + pre` (preview_frame.js)
+    let html = super::dev_error_page("a <b> (app/page.tsx:1)", super::ErrorContext { since: 7, posted: false }, false);
+    assert!(html.contains("<title>Server Error</title>"));
+    assert!(html.contains("</h1><pre>a &lt;b&gt; (app/page.tsx:1)</pre>"));
+    assert!(html.contains("var shown = 7,") && !html.contains("__POSTED__") && !html.contains("__RETRY__"));
+}

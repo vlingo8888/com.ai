@@ -41,6 +41,7 @@
     "build:wasm": "bun ./scripts/build-wasm.ts",
     "build:installers": "bun ./scripts/build-installers.ts",
     "build:local": "bun run build:rust && bun run build:cli",
+    "pglite:local": "bun ./scripts/use-local-pglite.ts",
     "compat": "bun tests/compat/run.ts",
     "bench": "bun scripts/bench.ts"
   },

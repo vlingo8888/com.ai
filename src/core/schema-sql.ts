@@ -79,6 +79,28 @@ function repairSchemaSql(ddl: string): string {
 }
 
 /**
+ * Tables of a tool live in their own schema ("diem_danh.checkins"): hand-written SQL and files from older pulls
+ * create them without CREATE SCHEMA, which PostgreSQL refuses. Puts CREATE SCHEMA IF NOT EXISTS first for every
+ * schema the text creates something in.
+ */
+function withSchemas(ddl: string): string {
+  const ident = '(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))';
+  const target = new RegExp(
+    "\\bCREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:UNLOGGED\\s+|MATERIALIZED\\s+)?(?:TABLE|SEQUENCE|TYPE|VIEW|FUNCTION)\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?" + ident + "\\s*\\.",
+    "gi",
+  );
+  const schemas = new Set<string>();
+  for (const m of ddl.matchAll(target)) {
+    const name = m[1] ?? m[2];
+    if (name && name.toLowerCase() !== "public" && name.toLowerCase() !== "pg_catalog") schemas.add(name);
+  }
+  // Already created by the text itself: a second CREATE SCHEMA IF NOT EXISTS is refused by some engine builds
+  for (const m of ddl.matchAll(new RegExp("\\bCREATE\\s+SCHEMA\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?" + ident, "gi"))) schemas.delete(m[1] ?? m[2]);
+  if (!schemas.size) return ddl;
+  return [...schemas].map((name) => 'CREATE SCHEMA IF NOT EXISTS "' + name.replace(/"/g, '""') + '";').join("\n") + "\n" + ddl;
+}
+
+/**
  * Loads the first schema file found, then the migrations in order. Whatever is not "already applied" goes
  * to onError (it may throw to stop). Returns after the last file.
  */
@@ -95,7 +117,7 @@ async function loadSchemaFiles(o: {
   if (schema) {
     // The engine undoes a whole text when one statement fails. Rules that rows of an existing database may
     // break come after the marker, one per line, and run on their own: the tables are kept either way.
-    const [tables, rules = ""] = repairSchemaSql(o.fs.readFileSync(schema, "utf-8")).split("\n-- Rules checked against existing rows, one per line\n");
+    const [tables, rules = ""] = withSchemas(repairSchemaSql(o.fs.readFileSync(schema, "utf-8"))).split("\n-- Rules checked against existing rows, one per line\n");
     for (const text of [tables, ...rules.split("\n").filter((line: string) => line.trim())]) {
       try {
         await o.exec(text);
@@ -111,7 +133,7 @@ async function loadSchemaFiles(o: {
   for (const name of files) {
     const file = o.path.join(o.migrationsDir, name);
     try {
-      await o.exec(o.fs.readFileSync(file, "utf-8"));
+      await o.exec(withSchemas(o.fs.readFileSync(file, "utf-8")));
     } catch (e: any) {
       if (schemaAlreadyThere(e)) continue;
       if (pulled && schemaAlreadyGone(e)) o.onWarning(file, e);

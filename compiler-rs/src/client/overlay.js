@@ -199,7 +199,7 @@ export function reportBuildError(payload) {
       file: payload.file,
       location: payload.line ? `./${payload.file}:${payload.line}:${payload.column}` : `./${payload.file}`,
       frame: payload.frame || "",
-      hint: "Sửa lỗi cú pháp ở vị trí trên rồi lưu file, trang sẽ tự cập nhật.",
+      hint: payload.hint || "Sửa lỗi cú pháp ở vị trí trên rồi lưu file, trang sẽ tự cập nhật.",
       frames: [],
       count: 1,
     });

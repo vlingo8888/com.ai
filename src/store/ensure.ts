@@ -8,6 +8,7 @@ import { join } from "path";
 import { logger, colors } from "../core/logger";
 import { resolveWorkerBun } from "../core/binaries";
 import { bunEnv } from "../core/self";
+import { withProjectLock } from "./lock";
 import { installProject, linksCurrent, lockfileCurrent, readProjectState, StoreUnsupportedError, usesStore } from "./index";
 
 /** The Bun that resolves versions (`--lockfile-only`) and fills its cache */
@@ -51,11 +52,12 @@ export interface EnsureOptions {
  * Zalo Mini App templates (`zmp-blank-templates`) don't declare `kysely` or `pg` in `package.json`,
  * even though server repositories import `kysely` and `core/runtime.ts` loads `pg` when
  * `DATABASE_URL` is set (without `pg`, it silently falls back to an empty local PGlite DB).
+ * Returns whether package.json needed it (`dryRun`: only tells).
  */
-function ensureDbDepsDeclared(projectDir: string) {
+function ensureDbDepsDeclared(projectDir: string, dryRun = false): boolean {
   const pkgPath = join(projectDir, "package.json");
-  if (!existsSync(pkgPath)) return;
-  if (!existsSync(join(projectDir, "types", "db.d.ts")) && !existsSync(join(projectDir, "schema.sql"))) return;
+  if (!existsSync(pkgPath)) return false;
+  if (!existsSync(join(projectDir, "types", "db.d.ts")) && !existsSync(join(projectDir, "schema.sql"))) return false;
   try {
     const raw = readFileSync(pkgPath, "utf-8");
     const pkg = JSON.parse(raw);
@@ -69,18 +71,20 @@ function ensureDbDepsDeclared(projectDir: string) {
       deps.pg = "^8.13.1";
       changed = true;
     }
-    if (!changed) return;
+    if (!changed || dryRun) return changed;
     pkg.dependencies = deps;
     writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf-8");
+    return true;
   } catch {
     // Ignore malformed package.json
+    return false;
   }
 }
 
 /** Installs what the project needs; never throws (the engine falls back to esm.sh for what is missing) */
 export async function ensurePackages(projectDir: string, options: EnsureOptions = {}): Promise<"store" | "node_modules"> {
   if (!existsSync(join(projectDir, "package.json"))) return usesStore(projectDir) ? "store" : "node_modules";
-  ensureDbDepsDeclared(projectDir);
+  if (ensureDbDepsDeclared(projectDir, true)) await withProjectLock(projectDir, async () => void ensureDbDepsDeclared(projectDir));
   if (!usesStore(projectDir)) {
     await bunInstall(projectDir, !!options.quiet);
     return "node_modules";

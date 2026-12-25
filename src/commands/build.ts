@@ -10,7 +10,9 @@ import { configWantsStandalone, createStandalone } from "./standalone";
 import { NataApiClient } from "../core/api";
 import { getLocalViewConfig } from "../core/config";
 import { studioEvent } from "../core/studio";
-import { buildStaticApp, STAGE_PERCENT, type StaticPublishStage } from "../core/static-build";
+import { buildFailure, buildStaticApp, STAGE_PERCENT, type StaticPublishStage } from "../core/static-build";
+import { readPublicEnv } from "../core/public-env";
+import { publishWarnings } from "../core/publish-warnings";
 import { writeZaloPackage, zaloRuntimePatch } from "../zalominiapp/static-package";
 import { collectProjectFiles } from "./save";
 
@@ -63,20 +65,19 @@ async function buildZaloStatic(
   projectDir: string,
   outputDir: string,
   view: { viewId: number; apiUrl?: string; token?: string; name?: string },
-  onStage: (stage: StaticPublishStage) => void
+  onStage: (stage: StaticPublishStage, receivedBytes?: number, totalBytes?: number) => void
 ) {
   const client = new NataApiClient(view.apiUrl, view.token);
   onStage("prepare");
-  const prepared = await client.prepareStaticPublish(view.viewId);
+  const prepared = await client.prepareStaticPublish(view.viewId, (received, total) => onStage("prepare", received, total));
   const local = collectProjectFiles(projectDir, projectDir, [], true).map((f) => ({ path: f.path, content: f.content }));
   // Files the app imports are loaded from the package's own folder (the bootstrap sets <base>)
+  const env = readPublicEnv(projectDir);
   const payload = await buildStaticApp({ ...prepared, ...(local.length > 0 ? { files: local } : {}), publicPath: "./" }, onStage, {
     patchRuntime: zaloRuntimePatch,
+    publicEnv: env.values,
   });
-  if (!payload.ok) {
-    const errors = (payload.errors ?? []).slice(0, 10).map((e: any) => (e.file ? `${e.file}:${e.line}: ${e.text}` : e.text));
-    throw new Error(`Build failed:\n${errors.join("\n")}`);
-  }
+  if (!payload.ok) throw buildFailure(payload);
   onStage("package");
   const written = writeZaloPackage(projectDir, outputDir, payload, {
     viewId: view.viewId,
@@ -84,7 +85,8 @@ async function buildZaloStatic(
     title: view.name,
   });
   onStage("done");
-  return { ...written, warnings: (payload.missingImports ?? []) as string[] };
+  const { items, notes } = publishWarnings({ build: payload.missingImports ?? [], files: local, env });
+  return { ...written, warnings: { items: [...written.warnings, ...items], notes } };
 }
 
 export async function buildCommand(options: BuildOptions = {}) {
@@ -116,8 +118,8 @@ export async function buildCommand(options: BuildOptions = {}) {
         projectDir,
         outputDir,
         { viewId, apiUrl: options.api || localView?.apiUrl, token: options.token, name: localView?.name },
-        (stage) => {
-          studioEvent({ type: "publish-progress", stage, percent: STAGE_PERCENT[stage] });
+        (stage, sentBytes, totalBytes) => {
+          studioEvent({ type: "publish-progress", stage, percent: STAGE_PERCENT[stage], sentBytes, totalBytes });
           spinner.update(`Packaging Zalo Mini App ${colors.bold}${STAGE_PERCENT[stage]}%${colors.reset}`);
         }
       );
@@ -128,7 +130,9 @@ export async function buildCommand(options: BuildOptions = {}) {
         { label: "Files", value: `${result.files} (${formatBytes(result.bytes)})`, color: colors.sky },
         { label: "Deploy Command", value: `zmp deploy --existing --outputDir ${relative(process.cwd(), outputDir) || "."}`, color: colors.yellow },
       ]);
-      for (const warning of result.warnings.slice(0, 10)) logger.warn(warning);
+      const { items, notes } = result.warnings;
+      if (items.length > 0) studioEvent({ type: "publish-warnings", items: items.slice(0, 20) });
+      for (const warning of [...items, ...notes].slice(0, 10)) logger.warn(warning);
     } else if (isZmp) {
       // Not linked to a cloud app: only the shell (the app's code is served by `com dev`)
       // 1. Ensure app-config.json exists

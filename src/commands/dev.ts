@@ -30,21 +30,27 @@ export function findEngineBinary(): string | null {
   return which && existsSync(which) ? which : null;
 }
 
-export async function findAvailablePort(startPort: number): Promise<number> {
-  let port = startPort;
-  while (port < startPort + 50) {
-    const isAvailable = await new Promise<boolean>((resolve) => {
-      const server = createServer();
-      server.once("error", () => resolve(false));
-      server.once("listening", () => {
-        server.close(() => resolve(true));
-      });
-      server.listen(port, "0.0.0.0");
+function canListen(port: number, host: string, free: (error: NodeJS.ErrnoException) => boolean): Promise<boolean> {
+  return new Promise((resolve) => {
+    const server = createServer();
+    server.once("error", (error) => resolve(free(error)));
+    server.once("listening", () => {
+      server.close(() => resolve(true));
     });
-    if (isAvailable) return port;
-    port++;
+    server.listen(port, host);
+  });
+}
+
+/**
+ * The first free port from `startPort` on. Never a busy one: the address built from it is written into the pages.
+ * `localhost` is `::1` first for browsers: another program there would be shown instead of the app. A machine
+ * without IPv6 fails with another error than "in use": nothing is in the way.
+ */
+export async function findAvailablePort(startPort: number): Promise<number> {
+  for (let port = startPort; port <= 65535; port++) {
+    if ((await canListen(port, "0.0.0.0", () => false)) && (await canListen(port, "::1", (error) => error.code !== "EADDRINUSE"))) return port;
   }
-  return startPort;
+  throw new Error(`No free port from ${startPort} up`);
 }
 
 export interface DevOptions {

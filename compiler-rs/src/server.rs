@@ -53,6 +53,13 @@ fn log_preview(value: &serde_json::Value) -> serde_json::Value {
     serde_json::Value::String(format!("{}… ({} KB, truncated in the dev log)", &text[..end], text.len() / 1024))
 }
 
+static HMR_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `HmrVersion::version` now, for pages that fail to render: they reload once it changes
+pub fn hmr_version() -> u64 {
+    HMR_VERSION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Mirrors watcher events (not query logs) from the HMR broadcast into `HmrVersion`
 fn spawn_hmr_version_tracker(hmr_tx: &broadcast::Sender<String>, hmr_version: Arc<RwLock<HmrVersion>>) {
     let mut rx = hmr_tx.subscribe();
@@ -66,11 +73,12 @@ fn spawn_hmr_version_tracker(hmr_tx: &broadcast::Sender<String>, hmr_version: Ar
                     }
                     let Ok(event) = serde_json::from_str::<serde_json::Value>(&msg) else { continue };
                     let event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                    if event_type != "reload" && event_type != "RELOAD" && event_type != "css" {
+                    if !matches!(event_type, "reload" | "RELOAD" | "css" | "update" | "full_reload") {
                         continue;
                     }
                     let mut v = hmr_version.write().await;
                     v.version += 1;
+                    HMR_VERSION.store(v.version, std::sync::atomic::Ordering::SeqCst);
                     v.last_type = Some(event_type.to_string());
                     v.last_file = event.get("file").and_then(|f| f.as_str()).map(|f| f.to_string());
                 }
@@ -95,9 +103,67 @@ pub enum ServeMode {
     Start,
 }
 
+/// `http://192.168.1.5:3000` after the server moved from port 3000 to another one. `None` when the
+/// address does not use that port (a tunnel, a backend set by hand elsewhere)
+fn moved_backend_url(url: &str, from: u16, to: u16) -> Option<String> {
+    let host = url.trim_end_matches('/').strip_suffix(&format!(":{from}"))?;
+    Some(format!("{host}:{to}"))
+}
+
+/// The address `com dev` listens on: `HOST` when it is an IP address (Studio sets 127.0.0.1, so other
+/// machines on the Wi-Fi cannot open the app), else every interface. Shells also set `HOST` to the name
+/// of the machine: not an address, ignored
+#[cfg(not(target_family = "wasm"))]
+fn bind_address(host: Option<&str>) -> std::net::IpAddr {
+    host.and_then(|h| h.trim().parse().ok()).unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn listen(address: std::net::IpAddr, port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    if !address.is_unspecified() {
+        // Another app listening on every interface does not stop macOS and Windows from giving this one
+        // the same port on 127.0.0.1, in front of it: check that the port is free everywhere first
+        let probe = tokio::net::TcpSocket::new_v4()?;
+        #[cfg(unix)]
+        probe.set_reuseaddr(true)?;
+        probe.bind((std::net::Ipv4Addr::UNSPECIFIED, port).into())?;
+    }
+    tokio::net::TcpListener::bind((address, port)).await
+}
+
 impl DevServer {
     #[cfg(not(target_family = "wasm"))]
     pub async fn run(root_dir: PathBuf, initial_port: u16, target: String) -> Result<(), Box<dyn std::error::Error>> {
+        // Auto-find next available port if in use
+        let mut port = initial_port;
+        let address = bind_address(std::env::var("HOST").ok().as_deref());
+        let listener = loop {
+            match listen(address, port).await {
+                Ok(l) => {
+                    if port != initial_port {
+                        crate::term::warn(&format!("Port {} is in use, using {} instead", initial_port, port));
+                    }
+                    break l;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    port += 1;
+                    if port > initial_port + 100 {
+                        return Err(format!("Could not find an available port between {} and {}", initial_port, port).into());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        // The CLI built the backend address from the port it asked for: pages and the worker must call
+        // the port this server really has. Before `prepare`, which starts the worker with this env
+        if port != initial_port {
+            for key in ["COM_BACKEND_URL", "NEXT_PUBLIC_API_URL"] {
+                if let Some(url) = std::env::var(key).ok().and_then(|url| moved_backend_url(&url, initial_port, port)) {
+                    std::env::set_var(key, url);
+                }
+            }
+        }
+
         let state = Self::prepare(root_dir, target).await;
         let root_dir = state.root_dir.clone();
         // Start native file system watcher for live HMR & CSS hot reload
@@ -127,26 +193,6 @@ impl DevServer {
             ),
         )
         .layer(axum::middleware::map_request(skip_local_compression));
-
-        // Auto-find next available port if in use
-        let mut port = initial_port;
-        let listener = loop {
-            match tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await {
-                Ok(l) => {
-                    if port != initial_port {
-                        crate::term::warn(&format!("Port {} is in use, using {} instead", initial_port, port));
-                    }
-                    break l;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                    port += 1;
-                    if port > initial_port + 100 {
-                        return Err(format!("Could not find an available port between {} and {}", initial_port, port).into());
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            }
-        };
 
         if std::env::var("COM_MANAGED").is_err() {
             println!("   - Local:        http://localhost:{}\n", port);
@@ -237,7 +283,9 @@ impl DevServer {
             .route("/apple-icon", get(apple_icon_handler))
             .route("/opengraph-image", get(og_image_handler))
             .route("/twitter-image", get(twitter_image_handler))
-            .route("/_nata/rpc", post(rpc_handler))
+            // Files, and pictures as text, in the arguments: the limit of route handlers
+            .route("/_nata/rpc", post(rpc_handler).layer(axum::extract::DefaultBodyLimit::max(RPC_BODY_LIMIT)))
+            .route("/_nata/uploads/{*path}", get(uploads_handler))
             .route("/app-config.json", get(zmp_app_config_handler))
             .route("/app.config.json", get(zmp_app_config_handler))
             .route("/hr.config.json", get(zmp_hr_config_handler))
@@ -389,7 +437,20 @@ async fn css_module_handler(State(state): State<AppState>, Path(path): Path<Stri
     headers.insert(header::CONTENT_TYPE, "application/javascript; charset=utf-8".parse().unwrap());
     headers.insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
     let rel = path.trim_start_matches('/');
-    match crate::css_compiler::stylesheet::css_module_js(&state.root_dir, rel) {
+    let mut result = crate::css_compiler::stylesheet::css_module_js(&state.root_dir, rel);
+    // `import "leaflet/dist/leaflet.css"` before anything imports leaflet itself: install it, like the
+    // packages of JavaScript imports (deps_handler)
+    if let (Err(message), Some(spec)) = (&mut result, rel.strip_prefix("node_modules/").filter(|spec| crate::deps::is_valid_specifier(spec))) {
+        let (name, _) = crate::deps::split_specifier(spec);
+        if crate::deps::installed_version(&state.root_dir, &name).is_none() {
+            if crate::deps::ensure_installed(&state.root_dir, &name).await.is_some() {
+                result = crate::css_compiler::stylesheet::css_module_js(&state.root_dir, rel);
+            } else if let Some(failure) = crate::deps::failure_of(&state.root_dir, &name) {
+                *message = failure.message;
+            }
+        }
+    }
+    match result {
         Ok(js) => (StatusCode::OK, headers, js).into_response(),
         Err(message) => {
             crate::term::error(&format!("Could not load ./{rel}"), Some(&message), None);
@@ -441,6 +502,13 @@ async fn deps_handler(
             (StatusCode::OK, headers, code).into_response()
         }
         crate::deps::DepResult::Fallback(url) => axum::response::Redirect::temporary(&url).into_response(),
+        crate::deps::DepResult::NotFound(err) => {
+            crate::term::error(&err.location(), Some(&err.message), Some(&err.frame));
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, "application/javascript; charset=utf-8".parse().unwrap());
+            headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+            (StatusCode::OK, headers, build_error_module(&err, Some("Sửa lại tên gói, hoặc bỏ dòng import này."))).into_response()
+        }
         crate::deps::DepResult::Error(message) => {
             crate::term::error(&format!("Could not prepare dependency {spec}"), Some(&message), None);
             // A module that reports through the dev overlay instead of an opaque network error
@@ -456,11 +524,72 @@ async fn deps_handler(
     }
 }
 
-async fn rpc_handler(
-    State(state): State<AppState>,
-    req_headers: HeaderMap,
-    Json(mut payload): Json<RpcPayload>,
-) -> impl IntoResponse {
+const RPC_BODY_LIMIT: usize = 50 * 1024 * 1024;
+
+/// The call in the request: JSON, or a form when the arguments hold files (`x-nata-rpc` then names the
+/// function; a header of our own, so another site cannot send such a form without asking first)
+async fn rpc_call(req: axum::extract::Request) -> Result<(RpcPayload, Option<crate::rpc::RpcForm>), axum::response::Response> {
+    use axum::extract::FromRequest;
+    let headers = req.headers().clone();
+    let header_text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(String::from);
+    let Some(call) = header_text("x-nata-rpc") else {
+        return Json::<RpcPayload>::from_request(req, &()).await.map(|Json(payload)| (payload, None)).map_err(|e| e.into_response());
+    };
+    let content_type = header_text("content-type").unwrap_or_default();
+    let payload = serde_json::from_str::<RpcPayload>(&crate::router::types::percent_decode(&call)).ok();
+    let Some(mut payload) = payload.filter(|_| content_type.starts_with("multipart/form-data")) else {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Invalid RPC form" }))).into_response());
+    };
+    let Ok(body) = axum::body::to_bytes(req.into_body(), RPC_BODY_LIMIT).await else {
+        let error = format!("Tệp quá lớn: tối đa {} MB cho mỗi lần gửi.", RPC_BODY_LIMIT / 1024 / 1024);
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({ "error": error }))).into_response());
+    };
+    let form = crate::rpc::RpcForm { content_type, body: body.to_vec() };
+    payload.args = Some(form.args_for_log());
+    Ok((payload, Some(form)))
+}
+
+/// What `upload()` of `core` keeps without S3: `.nata/uploads/`
+async fn uploads_handler(State(state): State<AppState>, Path(path): Path<String>) -> axum::response::Response {
+    let rel = std::path::Path::new(&path);
+    if path.contains('\\') || !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(bytes) = crate::platform::fs::read(&state.root_dir.join(".nata/uploads").join(rel)).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let content_type = match ext.as_str() {
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "txt" | "csv" => "text/plain; charset=utf-8",
+        // Never run as part of the app: anybody may have uploaded it
+        "js" | "mjs" | "css" => "text/plain; charset=utf-8",
+        ext => crate::prod::content_type(ext),
+    };
+    let mut response = (StatusCode::OK, [(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-cache")], bytes).into_response();
+    response.headers_mut().insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    if ext == "svg" {
+        // An SVG opened on its own may hold scripts; as an <img> this changes nothing
+        response.headers_mut().insert("content-security-policy", HeaderValue::from_static("sandbox"));
+    }
+    response
+}
+
+async fn rpc_handler(State(state): State<AppState>, req: axum::extract::Request) -> impl IntoResponse {
+    let req_headers = req.headers().clone();
+    let (mut payload, form) = match rpc_call(req).await {
+        Ok(call) => call,
+        Err(response) => return response,
+    };
     let mod_name = payload.module.clone();
     let action_name = payload.action.clone().unwrap_or_else(|| "default".to_string());
     let rpc_start = std::time::Instant::now();
@@ -474,7 +603,7 @@ async fn rpc_handler(
     }
 
     let dev_panel = !crate::mode::is_production();
-    match RpcExecutor::execute_full(&state.root_dir, payload.clone()).await {
+    match RpcExecutor::execute_with_form(&state.root_dir, payload.clone(), form).await {
         Ok(output) => {
             let rpc_duration = (rpc_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
             let now_iso = format_iso_now();
@@ -1650,14 +1779,19 @@ export default {
 
 /// ES module served in place of a file that failed to compile: it hands the error to the dev overlay
 /// ("Build Error", shown on web and inside Zalo alike) and then fails the import.
-fn build_error_module(err: &crate::swc_compiler::CompileError) -> String {
-    let payload = serde_json::to_string(err).unwrap_or_else(|_| "{}".to_string());
+fn build_error_module(err: &crate::swc_compiler::CompileError, hint: Option<&str>) -> String {
+    let mut payload = serde_json::to_value(err).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(hint) = hint {
+        payload["hint"] = hint.into();
+    }
     format!(
         "const __nataBuildError = {payload};\n\
          if (typeof window !== \"undefined\" && typeof window.__NATA_BUILD_ERROR__ === \"function\") window.__NATA_BUILD_ERROR__(__nataBuildError);\n\
          const __nataErr = new SyntaxError(__nataBuildError.message);\n\
          __nataErr.__nataBuildError = __nataBuildError;\n\
-         throw __nataErr;\n"
+         __nataErr.__nataVersion = {};\n\
+         throw __nataErr;\n",
+        hmr_version()
     )
 }
 
@@ -1732,6 +1866,10 @@ pub fn prewarm_client_bundle(root: &std::path::Path, file: &std::path::Path) {
     let Ok(compiled) = crate::module_graph::compile(root, file, crate::resolver::Layer::Client, &content) else {
         return;
     };
+    // `bundle_handler` answers with the error
+    if !compiled.missing_files.is_empty() {
+        return;
+    }
     let js = crate::resolver::ImportResolver::soften_remote_named_imports(&compiled.code);
     let etag = format!("\"{}\"", &blake3::hash(js.as_bytes()).to_hex()[..16]);
     let rel = crate::swc_compiler::module::relative(root, file);
@@ -1813,8 +1951,12 @@ async fn bundle_handler(
                     // SWC (on a cache miss) and the cache lookup are CPU work: off the request threads
                     let (root, file) = (state.root_dir.clone(), resolved.absolute_path.clone());
                     let compiled = crate::platform::spawn_blocking(move || {
-                        crate::module_graph::compile(&root, &file, crate::resolver::Layer::Client, &content)
-                            .map(|compiled| crate::resolver::ImportResolver::soften_remote_named_imports(&compiled.code))
+                        let compiled = crate::module_graph::compile(&root, &file, crate::resolver::Layer::Client, &content)?;
+                        // Else the browser only says that this file failed to load
+                        match compiled.missing_file_error(&crate::swc_compiler::module::relative(&root, &file), &content) {
+                            Some(err) => Err(err),
+                            None => Ok(crate::resolver::ImportResolver::soften_remote_named_imports(&compiled.code)),
+                        }
                     })
                     .await;
                     let Ok(compiled) = compiled else {
@@ -1847,7 +1989,8 @@ async fn bundle_handler(
                         Err(err) => {
                             crate::term::error(&err.location(), Some(&err.message), Some(&err.frame));
                             js_headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-                            (StatusCode::OK, js_headers, build_error_module(&err)).into_response()
+                            let hint = err.message.starts_with("Không tìm thấy").then_some("Tạo file này, hoặc sửa lại đường dẫn trong dòng import.");
+                            (StatusCode::OK, js_headers, build_error_module(&err, hint)).into_response()
                         }
                     };
                 }
@@ -1888,7 +2031,7 @@ async fn bundle_handler(
                         let mut headers = HeaderMap::new();
                         headers.insert(header::CONTENT_TYPE, "application/javascript; charset=utf-8".parse().unwrap());
                         headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-                        (StatusCode::OK, headers, build_error_module(&err)).into_response()
+                        (StatusCode::OK, headers, build_error_module(&err, None)).into_response()
                     }
                 }
             }
@@ -2090,6 +2233,20 @@ async fn app_router_fallback_handler(State(state): State<AppState>, mut req: axu
     response
 }
 
+/// The file of `public/` behind a URL path. Only paths with an extension: pages do no disk I/O
+fn public_file(root: &std::path::Path, path: &str) -> Option<std::path::PathBuf> {
+    let rel = crate::router::types::percent_decode(path.trim_start_matches('/'));
+    if !rel.rsplit('/').next()?.contains('.') || rel.contains('\\') {
+        return None;
+    }
+    let rel = std::path::Path::new(&rel);
+    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let file = root.join("public").join(rel);
+    file.is_file().then_some(file)
+}
+
 fn static_file_exists(root: &std::path::Path, path: &str) -> bool {
     let rel = path.trim_start_matches('/');
     !rel.is_empty() && !rel.contains("..") && (root.join("public").join(rel).is_file() || root.join(rel).is_file())
@@ -2153,6 +2310,17 @@ async fn route_request(state: AppState, req: axum::extract::Request) -> impl Int
     {
         let redirect_url = format!("https://esm.sh{}", path);
         return axum::response::Redirect::temporary(&redirect_url).into_response();
+    }
+
+    // `public/` is served at the site root, before the routes (a catch-all must not answer for an
+    // image), like Next.js and the published app
+    if matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+        if let Some(file) = public_file(&state.root_dir, &path) {
+            if let Ok(bytes) = crate::platform::fs::read(&file).await {
+                let headers = [(header::CONTENT_TYPE, crate::prod::content_type(&file.to_string_lossy())), (header::CACHE_CONTROL, "no-cache")];
+                return (StatusCode::OK, headers, bytes).into_response();
+            }
+        }
     }
 
     // In-memory router matching with zero disk I/O
@@ -2467,7 +2635,35 @@ async fn route_request(state: AppState, req: axum::extract::Request) -> impl Int
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_is_the_address_to_listen_on_only_when_it_is_one() {
+        assert_eq!(super::bind_address(Some("127.0.0.1")).to_string(), "127.0.0.1");
+        for host in [None, Some("0.0.0.0"), Some("my-mac.local"), Some("")] {
+            assert_eq!(super::bind_address(host).to_string(), "0.0.0.0");
+        }
+    }
+
+    #[test]
+    fn public_files_answer_at_the_site_root() {
+        let root = std::env::temp_dir().join(format!("com-public-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("public/images")).unwrap();
+        std::fs::write(root.join("public/images/Hà Nội.webp"), "x").unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        assert!(super::public_file(&root, "/images/H%C3%A0%20N%E1%BB%99i.webp").is_some());
+        for path in ["/images", "/images/none.webp", "/package.json", "/../package.json", "/%2e%2e/package.json", "//etc/hosts.txt"] {
+            assert!(super::public_file(&root, path).is_none(), "{path}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     use super::*;
+
+    #[test]
+    fn backend_url_follows_the_port() {
+        assert_eq!(super::moved_backend_url("http://192.168.1.5:3000", 3000, 3056).as_deref(), Some("http://192.168.1.5:3056"));
+        assert_eq!(super::moved_backend_url("https://abc.tunnel.dev", 3000, 3056), None);
+        assert_eq!(super::moved_backend_url("http://localhost:13000", 3000, 3056), None);
+    }
 
     #[test]
     fn test_only_requests_from_this_machine_skip_compression() {
@@ -2517,7 +2713,7 @@ mod tests {
     #[test]
     fn test_build_error_module_reports_to_overlay() {
         let err = crate::swc_compiler::SwcCompiler::compile("export const b = ;\n", "app/page.tsx").unwrap_err();
-        let js = build_error_module(&err);
+        let js = build_error_module(&err, None);
         assert!(js.contains("window.__NATA_BUILD_ERROR__(__nataBuildError)"));
         assert!(js.contains(r#""file":"app/page.tsx""#));
         assert!(js.contains(r#""line":1"#));

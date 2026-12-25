@@ -28,6 +28,9 @@ pub struct ModuleNode {
     pub directive: Option<Directive>,
     pub exports: Vec<String>,
     pub actions: Vec<(String, String)>,
+    /// Imports it could not find: packages, and files of the project (see `CompiledModule`)
+    pub missing_packages: Vec<String>,
+    pub missing_files: Vec<(String, bool)>,
     pub version: u32,
 }
 
@@ -45,6 +48,9 @@ pub struct ModuleGraph {
     fonts: std::collections::BTreeMap<String, crate::swc_compiler::fonts::FontRequest>,
     /// Bumped when a new font request appears (the font stylesheet changes)
     pub fonts_version: u32,
+    /// Stylesheets each server component imports. Like `fonts`, kept when the worker restarts: the open
+    /// page still needs them
+    stylesheets: HashMap<PathBuf, Vec<String>>,
 }
 
 impl ModuleGraph {
@@ -87,6 +93,13 @@ impl ModuleGraph {
                 self.fonts_version += 1;
             }
         }
+        if layer == Layer::Rsc {
+            if compiled.stylesheets.is_empty() {
+                self.stylesheets.remove(file);
+            } else {
+                self.stylesheets.insert(file.to_path_buf(), compiled.stylesheets.clone());
+            }
+        }
         let version = self.version(file, layer);
         self.nodes.insert(
             key,
@@ -98,9 +111,38 @@ impl ModuleGraph {
                 directive: compiled.directive,
                 exports: compiled.exports.clone(),
                 actions: compiled.actions.clone(),
+                missing_packages: compiled.missing_packages.clone(),
+                missing_files: compiled.missing_files.clone(),
                 version,
             },
         );
+    }
+
+    /// Modules importing a file that did not exist when they were compiled
+    pub fn waiting_for_files(&self) -> Vec<ModuleKey> {
+        self.nodes.iter().filter(|(_, node)| !node.missing_files.is_empty()).map(|(key, _)| key.clone()).collect()
+    }
+
+    /// A module of the project importing the package `name`, which is not installed
+    pub fn importer_of_package(&self, name: &str) -> Option<PathBuf> {
+        self.nodes.values().filter(|node| node.missing_packages.iter().any(|p| p == name)).map(|node| node.file.clone()).min()
+    }
+
+    /// Whether a file imports the package `name`, which is not installed. One edited since it was compiled does
+    /// not count: the worker loads it again, and asks for what it imports now
+    pub fn needs_package(&self, name: &str) -> bool {
+        self.nodes.values().any(|node| {
+            node.missing_packages.iter().any(|p| p == name) && std::fs::read(&node.file).is_ok_and(|source| *blake3::hash(&source).as_bytes() == node.hash)
+        })
+    }
+
+    /// `file` was deleted: the same content written again later is a change
+    pub fn forget_content(&mut self, file: &Path) {
+        for layer in [Layer::Client, Layer::Ssr, Layer::Rsc] {
+            if let Some(node) = self.nodes.get_mut(&(file.to_path_buf(), layer)) {
+                node.hash = [0; 32];
+            }
+        }
     }
 
     /// A file changed: bumps its version in every layer and, in the server layers, the version of
@@ -150,6 +192,13 @@ impl ModuleGraph {
     /// Every `next/font` request seen so far
     pub fn fonts(&self) -> Vec<crate::swc_compiler::fonts::FontRequest> {
         self.fonts.values().cloned().collect()
+    }
+
+    /// Stylesheets imported by server components, those of packages first: the project's own rules win
+    pub fn stylesheets(&self) -> Vec<String> {
+        let names: std::collections::BTreeSet<&String> = self.stylesheets.iter().filter(|(file, _)| file.exists()).flat_map(|(_, names)| names).collect();
+        let (packages, own): (Vec<_>, Vec<_>) = names.into_iter().cloned().partition(|name| name.starts_with("node_modules/"));
+        packages.into_iter().chain(own).collect()
     }
 
     /// The module and export a server action id refers to
@@ -298,7 +347,9 @@ pub fn compile(root: &Path, file: &Path, layer: Layer, source: &str) -> Result<C
     let cached = cache
         .as_ref()
         .and_then(|c| c.get(&cache_key))
-        .and_then(|json| serde_json::from_str::<CompiledModule>(&json).ok());
+        .and_then(|json| serde_json::from_str::<CompiledModule>(&json).ok())
+        // Moved or deleted since (`hero.tsx` → `hero/index.tsx`): resolve its imports again
+        .filter(|compiled| compiled.imports.iter().filter(|p| p.starts_with(&root) && !p.components().any(|c| c.as_os_str() == "node_modules")).all(|p| p.exists()));
     let compiled = match cached {
         Some(compiled) => compiled,
         None => {
@@ -313,7 +364,8 @@ pub fn compile(root: &Path, file: &Path, layer: Layer, source: &str) -> Result<C
                     package_specifier: package_specifier.as_deref(),
                 },
             )?;
-            if let (Some(cache), Ok(json)) = (&cache, serde_json::to_string(&compiled)) {
+            // A missing file may exist the next time
+            if let (true, Some(cache), Ok(json)) = (compiled.missing_files.is_empty(), &cache, serde_json::to_string(&compiled)) {
                 cache.put(&cache_key, &json);
             }
             compiled

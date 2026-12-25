@@ -1,0 +1,44 @@
+<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Server Error</title><style>
+:root{color-scheme:light dark}
+body{box-sizing:border-box;min-height:100vh;margin:0;padding:32px 24px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#fafafa;color:#1c1c1f;font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;text-align:center}
+h1{margin:0;font-size:20px;line-height:1.4;font-weight:600}
+h1 span,p span{display:block;font-size:13px;font-weight:400;color:#77777f}
+:lang(vi-VN) span{display:none}
+p{order:1;margin:0;color:#55555c}
+pre{order:2;box-sizing:border-box;width:100%;max-width:640px;max-height:38vh;margin:12px 0 0;padding:12px 14px;overflow:auto;border:1px solid #e4e4e8;border-radius:10px;background:#fff;color:#66666e;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;text-align:left;white-space:pre-wrap;overflow-wrap:anywhere}
+@media (prefers-color-scheme:dark){body{background:#161618;color:#ededf0}h1 span,p span{color:#8f8f98}p{color:#b4b4bc}pre{background:#1e1e21;border-color:#303036;color:#a5a5ae}}
+</style></head><body><h1>Trang này đang có lỗi<span>This page has an error</span></h1><pre>__MESSAGE__</pre><p>Trang sẽ tự tải lại khi lỗi được sửa.<span>It reloads by itself once the error is fixed.</span></p><script>
+(function () {
+  var texts = {
+    fr: ["Cette page contient une erreur", "Elle se rechargera d’elle-même une fois l’erreur corrigée."],
+    ja: ["このページでエラーが発生しています", "修正されると自動的に再読み込みされます。"],
+    ko: ["이 페이지에 오류가 있습니다", "오류가 수정되면 자동으로 다시 불러옵니다."],
+    zh: ["此页面出现错误", "修复后会自动重新加载。"],
+  };
+  // Vietnamese alone for a Vietnamese browser; with English under it for the languages not listed here
+  // (many Vietnamese users keep their computer in English)
+  var lang = (navigator.language || "").slice(0, 2).toLowerCase();
+  if (lang === "vi") document.documentElement.lang = "vi-VN";
+  if (texts[lang]) {
+    document.documentElement.lang = lang;
+    document.querySelector("h1").textContent = texts[lang][0];
+    document.querySelector("p").textContent = texts[lang][1];
+  }
+  // A page that answered a form must not send it again
+  var posted = __POSTED__;
+  function reload() {
+    if (posted && !location.hash) location.replace(location.href);
+    else location.reload();
+  }
+  // The code changed since this page was rendered, or the dev server started again
+  var shown = __VERSION__, down = false;
+  (function poll() {
+    fetch("/_nata/hmr_version", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (d) { if (down || d.version !== shown) reload(); else setTimeout(poll, 1000); })
+      .catch(function () { down = true; setTimeout(poll, 1000); });
+  })();
+  // A package that could not be downloaded is tried again
+  if (__RETRY__) setTimeout(reload, 35000);
+})();
+</script><script type="module" src="/_nata/overlay.js"></script></body></html>

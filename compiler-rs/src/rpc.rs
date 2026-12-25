@@ -13,6 +13,26 @@ pub struct RpcPayload {
     pub cookies: Option<String>,
 }
 
+/// A call whose arguments hold a FormData, a File or a Blob: the multipart body the browser sent, read by
+/// the worker (`formArgs` in rpc_runtime.ts; `generate_proxy_code` writes it)
+#[derive(Debug, Clone)]
+pub struct RpcForm {
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+impl RpcForm {
+    /// The arguments without the files, for the logs: the first field of the form
+    pub fn args_for_log(&self) -> serde_json::Value {
+        let find = |from: usize, needle: &[u8]| self.body[from..].windows(needle.len()).position(|w| w == needle).map(|at| from + at);
+        find(0, b"\r\n\r\n")
+            .map(|at| at + 4)
+            .and_then(|start| find(start, b"\r\n--").map(|end| &self.body[start..end]))
+            .and_then(|json| serde_json::from_slice(json).ok())
+            .unwrap_or_else(|| serde_json::json!(["(form data)"]))
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct SetCookieInfo {
     pub name: String,
@@ -312,6 +332,28 @@ function repairSchemaSql(ddl: string): string {
 }
 
 /**
+ * Tables of a tool live in their own schema ("diem_danh.checkins"): hand-written SQL and files from older pulls
+ * create them without CREATE SCHEMA, which PostgreSQL refuses. Puts CREATE SCHEMA IF NOT EXISTS first for every
+ * schema the text creates something in.
+ */
+function withSchemas(ddl: string): string {
+  const ident = '(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))';
+  const target = new RegExp(
+    "\\bCREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:UNLOGGED\\s+|MATERIALIZED\\s+)?(?:TABLE|SEQUENCE|TYPE|VIEW|FUNCTION)\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?" + ident + "\\s*\\.",
+    "gi",
+  );
+  const schemas = new Set<string>();
+  for (const m of ddl.matchAll(target)) {
+    const name = m[1] ?? m[2];
+    if (name && name.toLowerCase() !== "public" && name.toLowerCase() !== "pg_catalog") schemas.add(name);
+  }
+  // Already created by the text itself: a second CREATE SCHEMA IF NOT EXISTS is refused by some engine builds
+  for (const m of ddl.matchAll(new RegExp("\\bCREATE\\s+SCHEMA\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?" + ident, "gi"))) schemas.delete(m[1] ?? m[2]);
+  if (!schemas.size) return ddl;
+  return [...schemas].map((name) => 'CREATE SCHEMA IF NOT EXISTS "' + name.replace(/"/g, '""') + '";').join("\n") + "\n" + ddl;
+}
+
+/**
  * Loads the first schema file found, then the migrations in order. Whatever is not "already applied" goes
  * to onError (it may throw to stop). Returns after the last file.
  */
@@ -328,7 +370,7 @@ async function loadSchemaFiles(o: {
   if (schema) {
     // The engine undoes a whole text when one statement fails. Rules that rows of an existing database may
     // break come after the marker, one per line, and run on their own: the tables are kept either way.
-    const [tables, rules = ""] = repairSchemaSql(o.fs.readFileSync(schema, "utf-8")).split("\n-- Rules checked against existing rows, one per line\n");
+    const [tables, rules = ""] = withSchemas(repairSchemaSql(o.fs.readFileSync(schema, "utf-8"))).split("\n-- Rules checked against existing rows, one per line\n");
     for (const text of [tables, ...rules.split("\n").filter((line: string) => line.trim())]) {
       try {
         await o.exec(text);
@@ -344,7 +386,7 @@ async function loadSchemaFiles(o: {
   for (const name of files) {
     const file = o.path.join(o.migrationsDir, name);
     try {
-      await o.exec(o.fs.readFileSync(file, "utf-8"));
+      await o.exec(withSchemas(o.fs.readFileSync(file, "utf-8")));
     } catch (e: any) {
       if (schemaAlreadyThere(e)) continue;
       if (pulled && schemaAlreadyGone(e)) o.onWarning(file, e);
@@ -589,6 +631,27 @@ export interface UploadOptions {
   acl?: "public-read" | "private";
 }
 
+/** Without S3 the file is kept in `.nata/uploads/`, served by the dev server at `/_nata/uploads/` */
+async function saveUpload(file: any, options: UploadOptions) {
+  const bytes = file && typeof file.arrayBuffer === "function"
+    ? Buffer.from(await file.arrayBuffer())
+    : file instanceof ArrayBuffer || ArrayBuffer.isView(file)
+      ? Buffer.from(file as any)
+      : null;
+  if (!bytes) throw new HttpError("upload() cần một tệp (File), nhưng không nhận được tệp nào.", 400);
+  const { mkdir, writeFile } = await import("fs/promises");
+  const { join } = await import("path");
+  // Only names below the folder: "..", "/x" and "C:\\x" cannot leave it
+  const dirs = String(options.path || "uploads").split(/[\\/]+/).map((s) => s.replace(/[<>:"|?*\x00-\x1f]/g, "").trim()).filter((s) => s && !/^\.+$/.test(s));
+  const named = /\.([a-z0-9]{1,8})$/i.exec(String(options.filename || file.name || ""))?.[1];
+  const ext = (named || /^[a-z]+\/(?:x-)?([a-z0-9]{1,8})(?:\+xml)?(?:;|$)/i.exec(String(file.type || ""))?.[1] || "bin").toLowerCase().replace(/^jpeg$/, "jpg");
+  const parts = [...dirs, `${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`];
+  const target = join(process.cwd(), ".nata", "uploads", ...parts);
+  await mkdir(join(target, ".."), { recursive: true });
+  await writeFile(target, bytes);
+  return { url: `/_nata/uploads/${parts.map(encodeURIComponent).join("/")}`, key: parts.join("/"), size: bytes.length };
+}
+
 export async function upload(file: any, options: UploadOptions = {}) {
   const uploadPath = options.path || "uploads";
   const name = (file && typeof file === "object" && file.name) ? file.name : "file.bin";
@@ -620,11 +683,8 @@ export async function upload(file: any, options: UploadOptions = {}) {
     } catch (e) {}
   }
 
-  return {
-    url: typeof file === "string" ? file : `/_nata/uploads/${key}`,
-    key,
-    size: (file && file.size) || 1024,
-  };
+  if (typeof file === "string") return { url: file, key, size: 1024 };
+  return saveUpload(file, options);
 }
 
 export const connections = {
@@ -761,6 +821,13 @@ export async function auth(token?: string) {
         return { id: decoded.userId || decoded.id || "1", ...decoded };
       }
     } catch {}
+  }
+  if (!(globalThis as any).__NATA_AUTH_WARNED__) {
+    (globalThis as any).__NATA_AUTH_WARNED__ = true;
+    console.warn(
+      "[Com.AI.VN] auth() luôn trả về một quản trị viên giả khi chạy thử. Trên bản đã xuất bản, người chưa đăng nhập tài khoản com sẽ bị từ chối (401). " +
+        "Khách hàng và nhân viên của ứng dụng cần phần đăng nhập riêng, lưu phiên bằng cookies()."
+    );
   }
   return { id: "1", name: "Admin User", email: "admin@example.com", role: "admin" };
 }
@@ -905,6 +972,16 @@ export default {
         project_dir: P,
         payload: RpcPayload,
     ) -> Result<RpcExecutionOutput, String> {
+        Self::execute_with_form(project_dir, payload, None).await
+    }
+
+    /// `execute_full` for a call sent as a form: its arguments come from `form` instead of `payload.args`,
+    /// which is only logged
+    pub async fn execute_with_form<P: AsRef<Path>>(
+        project_dir: P,
+        payload: RpcPayload,
+        form: Option<RpcForm>,
+    ) -> Result<RpcExecutionOutput, String> {
         let root_canon = dunce_canonicalize(project_dir.as_ref());
         let root = &root_canon;
         
@@ -928,7 +1005,7 @@ export default {
         };
         let clean = payload.module.trim_start_matches("./").trim_start_matches("@/").trim_start_matches("~/").trim_start_matches('/');
 
-        let input = serde_json::json!({
+        let mut input = serde_json::json!({
             "tsPath": clean_path(&ts_path),
             "moduleSpecifier": crate::module_graph::server_module_specifier(root, &clean_path(&ts_path)),
             "action": action,
@@ -939,11 +1016,19 @@ export default {
             "cleanMod": clean.trim_start_matches("modules/").trim_start_matches("plugins/"),
         });
 
+        let form_body = match &form {
+            Some(form) => {
+                input["contentType"] = form.content_type.clone().into();
+                form.body.clone()
+            }
+            None => Vec::new(),
+        };
+
         let start_time = std::time::Instant::now();
 
         // Persistent Bun worker; a one-off process (same runtime, printing between delimiters) otherwise
         let (parsed, user_stdout, stdout, stderr, success) =
-            match crate::worker_pool::call(root, "rpc", input.clone(), Vec::new()).await {
+            match crate::worker_pool::call(root, "rpc", input.clone(), form_body).await {
                 Ok(reply) => {
                     let parsed = match reply.error() {
                         Some(err) => serde_json::json!({ "error": err }),
@@ -956,6 +1041,9 @@ export default {
                     (serde_json::json!({ "error": e }), String::new(), String::new(), String::new(), false)
                 }
                 Err(crate::worker_pool::WorkerError::Unavailable(_)) => {
+                    if let Some(form) = &form {
+                        input["formBase64"] = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &form.body).into();
+                    }
                     let runner_script = format!(
                         r#"import {{ runRpc }} from {runtime};
 const {{ payload, code }} = await runRpc({input});
@@ -1423,6 +1511,14 @@ pub fn dunce_canonicalize<P: AsRef<Path>>(p: P) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::RpcExecutor;
+
+    #[test]
+    fn a_form_call_is_logged_by_its_arguments() {
+        let body = "--x\r\nContent-Disposition: form-data; name=\"__nata\"\r\n\r\n[{\"title\":\"Xin chào\"},{\"__nataPart\":0}]\r\n--x\r\nContent-Disposition: form-data; name=\"part0\"; filename=\"a.png\"\r\n\r\n123\r\n--x--\r\n";
+        let form = |body: &str| super::RpcForm { content_type: "multipart/form-data; boundary=x".into(), body: body.as_bytes().to_vec() };
+        assert_eq!(form(body).args_for_log(), serde_json::json!([{ "title": "Xin chào" }, { "__nataPart": 0 }]));
+        assert_eq!(form("").args_for_log(), serde_json::json!(["(form data)"]));
+    }
 
     #[test]
     fn only_a_standalone_com_runs_as_bun() {

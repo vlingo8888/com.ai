@@ -16,6 +16,9 @@ export interface RpcInput {
   /** `action` is a method of the default export (an object of a `"use server"` module), not an export */
   defaultMethod?: boolean;
   args: unknown;
+  /** The arguments hold files: they come in a form of this type (the request body, or `formBase64`) */
+  contentType?: string;
+  formBase64?: string;
   cookiesStr: string;
   /** Module path as written by the caller, used in error messages, e.g. `modules/items` */
   clean: string;
@@ -81,9 +84,38 @@ async function runLifecycle(input: RpcInput) {
   }
 }
 
-async function invoke(input: RpcInput): Promise<unknown> {
+/**
+ * The arguments of a call sent as a form (`generate_proxy_code`): the field `__nata` is their JSON, where
+ * `{ __nataForm: [[name, value]] }` stands for a FormData and `{ __nataPart: n }` for the file in `part<n>`.
+ * The values keep their types, except in one argument that is an object with files directly in it: the browser
+ * turned its other fields into text already, as a published app gets them (`asFields` in generate_proxy_code).
+ */
+async function formArgs(contentType: string, body: Uint8Array): Promise<unknown> {
+  const form = await new Response(body as any, { headers: { "content-type": contentType } }).formData();
+  const file = (ref: any) => {
+    const part: any = form.get(`part${ref.__nataPart}`);
+    if (!(part instanceof Blob)) return new File(part ? [part] : [], "");
+    return ref.blob ? new Blob([part], { type: part.type }) : part;
+  };
+  const revive = (value: any): any => {
+    if (!value || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map(revive);
+    if (typeof value.__nataPart === "number") return file(value);
+    if (Array.isArray(value.__nataForm)) {
+      const data = new FormData();
+      for (const [name, entry] of value.__nataForm) data.append(name, revive(entry));
+      return data;
+    }
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, revive(v)]));
+  };
+  return revive(JSON.parse(String(form.get("__nata") ?? "[]")));
+}
+
+async function invoke(input: RpcInput, body?: Uint8Array): Promise<unknown> {
   const mod: any = await importModule(input.moduleSpecifier || input.tsPath);
-  const rawArgs = input.args;
+  const rawArgs = input.contentType
+    ? await formArgs(input.contentType, input.formBase64 ? Buffer.from(input.formBase64, "base64") : (body ?? new Uint8Array()))
+    : input.args;
   const args = Array.isArray(rawArgs) ? rawArgs : rawArgs !== null && rawArgs !== undefined ? [rawArgs] : [];
   const actionName = input.action;
 
@@ -127,7 +159,7 @@ async function invoke(input: RpcInput): Promise<unknown> {
   return res;
 }
 
-export async function runRpc(input: RpcInput): Promise<RpcResult> {
+export async function runRpc(input: RpcInput, body?: Uint8Array): Promise<RpcResult> {
   const g = globalThis as any;
   g.__NATA_COOKIES__ = parseCookies(input.cookiesStr);
   g.__NATA_SET_COOKIES__ = [];
@@ -136,7 +168,7 @@ export async function runRpc(input: RpcInput): Promise<RpcResult> {
   const queries = () => (Array.isArray(g.__NATA_QUERY_LOGS__) ? g.__NATA_QUERY_LOGS__ : []);
   try {
     await runLifecycle(input);
-    const res = await invoke(input);
+    const res = await invoke(input, body);
     const setCookies = Array.isArray(g.__NATA_SET_COOKIES__) ? g.__NATA_SET_COOKIES__ : [];
     return {
       payload: { __nata_rpc_data__: res ?? null, __nata_set_cookies__: setCookies, __nata_queries__: queries() },

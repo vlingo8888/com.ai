@@ -2,9 +2,28 @@ import { describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { collectProjectFiles, computeDeleted, isBinaryFile, recordSave } from "../src/commands/save";
+import { collectProjectFiles, computeDeleted, isBinaryFile, recordSave, unresolvedConflicts } from "../src/commands/save";
 import { NataApiClient, SaveConflictError } from "../src/core/api";
 import { saveLocalViewConfig, getLocalViewConfig } from "../src/core/config";
+
+describe("Save Command - unresolvedConflicts", () => {
+  it("lists files left in .nata/merge until they equal the cloud version or the folder is gone", () => {
+    const dir = mkdtempSync(join(tmpdir(), "com-merge-test-"));
+    try {
+      expect(unresolvedConflicts(dir)).toEqual([]);
+      mkdirSync(join(dir, "app"), { recursive: true });
+      mkdirSync(join(dir, ".nata", "merge", "app"), { recursive: true });
+      writeFileSync(join(dir, "app", "page.tsx"), "mine");
+      writeFileSync(join(dir, ".nata", "merge", "app", "page.tsx.cloud"), "theirs");
+      writeFileSync(join(dir, ".nata", "merge", "app", "page.tsx.base"), "old");
+      expect(unresolvedConflicts(dir)).toEqual(["app/page.tsx"]);
+      writeFileSync(join(dir, "app", "page.tsx"), "theirs");
+      expect(unresolvedConflicts(dir)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("Save Command - collectProjectFiles", () => {
   it("should collect project files and ignore system, build, and secret files", () => {

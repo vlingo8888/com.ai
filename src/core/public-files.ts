@@ -84,3 +84,20 @@ export function publicPayload(entries: PublicEntry[], current: Record<string, st
     return { path, hash, base64: readFileSync(file).toString("base64") };
   });
 }
+
+/** A path given to `--remove-public`, as the site names it: relative to `public/`, or as the warning shows it ("public/a.png") */
+export function publicSitePath(path: string, current: Record<string, string>): string {
+  const own = `/${path.normalize("NFC").replace(/^(\.?\/)+/, "")}`;
+  return !(own in current) && own.startsWith("/public/") ? own.slice("/public".length) : own;
+}
+
+/**
+ * Files of the current deploy that this computer does not have and did not delete: put there from another
+ * computer. They stay on the site; `removed` tells what was deleted here.
+ */
+export function keptPublicFiles(entries: PublicEntry[], current: Record<string, string>, removed: (path: string) => boolean): PublicEntry[] {
+  const local = new Set(entries.map((e) => e.path));
+  return Object.entries(current)
+    .filter(([path]) => !local.has(path) && !removed(path))
+    .map(([path, hash]) => ({ path, hash, file: "", size: 0 }));
+}

@@ -104,6 +104,67 @@ describe("schema.sql generator", () => {
   });
 });
 
+/** @pglite/core 1.0.0 on npm has no CREATE SCHEMA; the engine in ../pglite (cloud databases) has it */
+const engineHasSchemas = await (async () => {
+  try {
+    await new PGlite().exec("CREATE SCHEMA IF NOT EXISTS probe");
+    return true;
+  } catch {
+    return false;
+  }
+})();
+if (!engineHasSchemas) console.warn("[schema-sql.test] engine without CREATE SCHEMA: tool schema tests skipped (COM_PGLITE_PATH=../pglite to run them)");
+
+describe.skipIf(!engineHasSchemas)("schema.sql of a tool's own schema", () => {
+  it("pulls tables outside public as schema.table and loads them again", async () => {
+    const dir = tempDir();
+    writeFileSync(
+      path.join(dir, "schema.sql"),
+      `CREATE TABLE notes (id SERIAL PRIMARY KEY, text TEXT);
+       CREATE SCHEMA diem_danh;
+       CREATE TABLE diem_danh.staff (id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+       CREATE TABLE diem_danh.checkins (id SERIAL PRIMARY KEY, staff_id INTEGER REFERENCES diem_danh.staff(id), day DATE NOT NULL, UNIQUE (staff_id, day));`,
+    );
+    const schema = await withEngine(() => introspectPGLite(dir));
+    expect(schema.tables.map((t) => t.name).sort()).toEqual(["diem_danh.checkins", "diem_danh.staff", "notes"]);
+    const ddl = generateSqlDdl(schema);
+    expect(ddl).toContain('CREATE SCHEMA IF NOT EXISTS "diem_danh";');
+    expect(ddl).toContain("CREATE TABLE IF NOT EXISTS diem_danh.checkins (");
+    expect(ddl).not.toContain("__q");
+    expect(ddl).toContain("REFERENCES diem_danh.staff(id)");
+
+    const db = new PGlite();
+    await db.exec(ddl);
+    await db.exec(ddl);
+    expect(await codeOf(db, "INSERT INTO diem_danh.staff (id, name) VALUES (1, 'An')")).toBe("ACCEPTED");
+    expect(await codeOf(db, "INSERT INTO diem_danh.staff (id, name) VALUES (2, 'An')")).not.toBe("ACCEPTED"); // 23505
+    expect(await codeOf(db, "INSERT INTO diem_danh.checkins (staff_id, day) VALUES (1, '2026-12-16')")).toBe("ACCEPTED");
+    expect(await codeOf(db, "INSERT INTO diem_danh.checkins (staff_id, day) VALUES (1, '2026-12-16')")).not.toBe("ACCEPTED"); // 23505
+    expect(await codeOf(db, "INSERT INTO diem_danh.checkins (staff_id, day) VALUES (9, '2026-12-17')")).not.toBe("ACCEPTED"); // 23503
+  });
+
+  it("creates the schema when hand-written SQL forgot it", async () => {
+    const dir = tempDir();
+    mkdirSync(path.join(dir, "migrations"));
+    writeFileSync(path.join(dir, "schema.sql"), "CREATE TABLE IF NOT EXISTS diem_danh.staff (id SERIAL PRIMARY KEY, name TEXT);");
+    writeFileSync(path.join(dir, "migrations", "01_more.sql"), "CREATE TABLE IF NOT EXISTS kho.items (id INTEGER PRIMARY KEY);");
+    const db = new PGlite();
+    const errors: string[] = [];
+    await runtime.loadSchemaFiles({
+      exec: (text: string) => db.exec(text),
+      schemaFiles: [path.join(dir, "schema.sql")],
+      migrationsDir: path.join(dir, "migrations"),
+      fs,
+      path,
+      onError: (file: string, e: any) => errors.push(path.basename(file) + ": " + (e?.message ?? e)),
+      onWarning: () => {},
+    });
+    expect(errors).toEqual([]);
+    expect(await codeOf(db, "INSERT INTO diem_danh.staff (name) VALUES ('An')")).toBe("ACCEPTED");
+    expect(await codeOf(db, "INSERT INTO kho.items VALUES (1)")).toBe("ACCEPTED");
+  });
+});
+
 /** introspectPGLite loads the engine of the project: point it at the one under test */
 async function withEngine<T>(run: () => Promise<T>): Promise<T> {
   if (!process.env.COM_PGLITE_PATH) return run();

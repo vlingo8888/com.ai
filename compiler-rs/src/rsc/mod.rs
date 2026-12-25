@@ -250,8 +250,9 @@ pub fn route_input(root: &Path, req: &PageRequest) -> Value {
 /// changes files in several waves and restarts the worker). The browser remembers a failed module for the
 /// life of the document, so retrying `import` can't help: wait until the server serves the module AND has
 /// been quiet for 3s (`/_nata/hmr_version` unchanged), then reload — at most 3 times a minute, so a real
-/// error still shows in the overlay.
-const WEBPACK_GLOBALS: &str = "(function(){var m=self.__nata_modules=new Map();var K='nata:chunk-reload';function recover(id,e){var s={};try{s=JSON.parse(sessionStorage.getItem(K)||'{}')||{}}catch(_){}if(!s.t||Date.now()-s.t>60000)s={n:0,t:Date.now()};if(s.n>=3)return Promise.reject(e);var tries=0,last=null,since=0;return new Promise(function(_,reject){(function poll(){Promise.all([fetch(id,{cache:'no-store'}),fetch('/_nata/hmr_version',{cache:'no-store'}).then(function(r){return r.json()})]).then(function(a){if(!a[0].ok)throw 0;var v=a[1]&&a[1].version;if(v!==last){last=v;since=Date.now();throw 0}if(Date.now()-since<3000)throw 0;s.n++;try{sessionStorage.setItem(K,JSON.stringify(s))}catch(_){}location.reload()}).catch(function(){if(++tries>120)reject(e);else setTimeout(poll,1000)})})()})}self.__webpack_chunk_load__=function(id){return import(id).then(function(x){m.set(id,x)},function(e){return recover(id,e)})};self.__webpack_require__=function(id){return m.get(id)};self.__webpack_require__.u=function(c){return c};self.__webpack_get_script_filename__=function(c){return c}})();";
+/// error still shows in the overlay. A module that does not compile (`build_error_module`) is not such a
+/// failure: the overlay already names the error, and the page is loaded again once the code changes.
+const WEBPACK_GLOBALS: &str = "(function(){var m=self.__nata_modules=new Map();var K='nata:chunk-reload';function recover(id,e){var s={};try{s=JSON.parse(sessionStorage.getItem(K)||'{}')||{}}catch(_){}if(!s.t||Date.now()-s.t>60000)s={n:0,t:Date.now()};if(s.n>=3)return Promise.reject(e);var tries=0,last=null,since=0;return new Promise(function(_,reject){(function poll(){Promise.all([fetch(id,{cache:'no-store'}),fetch('/_nata/hmr_version',{cache:'no-store'}).then(function(r){return r.json()})]).then(function(a){if(!a[0].ok)throw 0;var v=a[1]&&a[1].version;if(v!==last){last=v;since=Date.now();throw 0}if(Date.now()-since<3000)throw 0;s.n++;try{sessionStorage.setItem(K,JSON.stringify(s))}catch(_){}location.reload()}).catch(function(){if(++tries>120)reject(e);else setTimeout(poll,1000)})})()})}function changed(id,e){var v=e.__nataVersion;return new Promise(function(){(function poll(){fetch('/_nata/hmr_version',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){if(v===undefined)v=d.version;if(d.version!==v)location.reload();else setTimeout(poll,1000)},function(){setTimeout(poll,1000)})})()})}self.__webpack_chunk_load__=function(id){return import(id).then(function(x){m.set(id,x)},function(e){return e&&e.__nataBuildError?changed(id,e):recover(id,e)})};self.__webpack_require__=function(id){return m.get(id)};self.__webpack_require__.u=function(c){return c};self.__webpack_get_script_filename__=function(c){return c}})();";
 
 /// Everything the document needs before the page's own `<head>` content: styles, import map, config
 /// next/image settings shared by the server render and the browser (same srcset on both sides)
@@ -321,7 +322,14 @@ pub fn head_start(root: &Path, stylesheet_tags: &str, target: &str) -> String {
     )
 }
 
-static FLIGHT_DEPS_READY: std::sync::OnceLock<tokio::sync::OnceCell<bool>> = std::sync::OnceLock::new();
+/// The packages of the Flight runtime were found (only success is remembered: a wrong package.json is
+/// corrected, the network comes back)
+static FLIGHT_DEPS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// package.json changed: check the packages of the Flight runtime again
+pub fn recheck_flight_runtime() {
+    FLIGHT_DEPS_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Installs the packages React Server Components need in the background when `com dev` starts, so
 /// the first page request does not wait for them
@@ -367,34 +375,84 @@ fn project_mentions(root: &Path, needles: &[&str]) -> bool {
 /// The Flight runtime must match the project's React version exactly. Projects on an older React
 /// use the framework's React 19 (installed once per machine, see framework_react.rs).
 async fn ensure_flight_runtime(root: &Path) -> Result<(), String> {
-    let cell = FLIGHT_DEPS_READY.get_or_init(tokio::sync::OnceCell::new);
-    let ok = *cell
-        .get_or_init(|| async {
-            if crate::framework_react::needed(root) {
-                return crate::framework_react::ensure(root).await;
-            }
-            let react = match crate::deps::ensure_installed(root, "react").await {
-                Some(v) => v,
-                None => return false,
-            };
-            if crate::deps::ensure_installed(root, "react-dom").await.is_none() {
-                return false;
-            }
-            // Fast Refresh is a dev nicety: without it, edits to client components reload the page
-            if crate::module_graph::refresh_enabled() {
-                let _ = crate::deps::ensure_dev_packages(root, &["react-refresh"]).await;
-            }
-            crate::deps::ensure_version(root, "react-server-dom-webpack", &react).await
-        })
-        .await;
-    if ok {
-        Ok(())
-    } else {
-        Err("React Server Components need react, react-dom and react-server-dom-webpack installed (bun add react react-dom react-server-dom-webpack)".into())
+    use std::sync::atomic::Ordering::SeqCst;
+    // One request checks (and installs), the others wait for it
+    static CHECKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    if FLIGHT_DEPS_READY.load(SeqCst) {
+        return Ok(());
+    }
+    let _checking = CHECKING.lock().await;
+    if FLIGHT_DEPS_READY.load(SeqCst) || install_flight_runtime(root).await {
+        FLIGHT_DEPS_READY.store(true, SeqCst);
+        return Ok(());
+    }
+    // The real reason first: usually another entry of package.json, or no network
+    let reason = crate::deps::first_failure(root).map(|f| format!("{}\n\n", f.message)).unwrap_or_default();
+    Err(format!("{reason}React Server Components need react, react-dom and react-server-dom-webpack installed (bun add react react-dom react-server-dom-webpack)"))
+}
+
+async fn install_flight_runtime(root: &Path) -> bool {
+    if crate::framework_react::needed(root) {
+        return crate::framework_react::ensure(root).await;
+    }
+    let (react, react_dom) = tokio::join!(crate::deps::ensure_installed(root, "react"), crate::deps::ensure_installed(root, "react-dom"));
+    let (Some(react), Some(_)) = (react, react_dom) else { return false };
+    // Fast Refresh is a dev nicety: without it, edits to client components reload the page
+    if crate::module_graph::refresh_enabled() {
+        let _ = crate::deps::ensure_dev_packages(root, &["react-refresh"]).await;
+    }
+    crate::deps::ensure_version(root, "react-server-dom-webpack", &react).await
+}
+
+/// What a page that failed says. `since`: the HMR version when its request began, compared by the page to
+/// reload once the code has changed; `posted`: it answers a form
+#[derive(Clone, Copy)]
+struct ErrorContext {
+    since: u64,
+    posted: bool,
+}
+
+impl ErrorContext {
+    fn new(posted: bool) -> Self {
+        ErrorContext { since: crate::server::hmr_version(), posted }
     }
 }
 
-fn error_page(status: StatusCode, message: &str) -> Response {
+/// Studio reads the title and `body > h1 + pre` (preview_frame.js): keep both
+fn dev_error_page(message: &str, context: ErrorContext, retry: bool) -> String {
+    include_str!("error_page.html")
+        .replace("__POSTED__", if context.posted { "true" } else { "false" })
+        .replace("__VERSION__", &context.since.to_string())
+        .replace("__RETRY__", if retry { "true" } else { "false" })
+        .replace("__MESSAGE__", &escape_html(message))
+}
+
+/// `Cannot find package 'x' from …`: starts with why `x` could not be installed, when it was tried
+fn explain_missing_package(root: &Path, message: &str) -> (String, bool) {
+    static MISSING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let failure = MISSING
+        .get_or_init(|| regex::Regex::new(r#"Cannot find (?:package|module) ['"]([^'"]+)['"]"#).unwrap())
+        .captures(message)
+        .and_then(|c| crate::deps::failure_of(root, &crate::deps::split_specifier(&c[1]).0));
+    match failure {
+        Some(f) => {
+            let retry = !f.not_found;
+            let reason = crate::deps::not_found_error(root, &f.spec, f.message).message;
+            (format!("{reason}\n\n{message}"), retry)
+        }
+        // The Flight runtime (`ensure_flight_runtime`) already says why
+        None => (message.to_string(), crate::deps::first_failure(root).is_some_and(|f| !f.not_found && message.starts_with(&f.message))),
+    }
+}
+
+fn error_page(root: &Path, status: StatusCode, message: &str, context: ErrorContext) -> Response {
+    if !crate::mode::is_production() {
+        let (message, retry) = explain_missing_package(root, message);
+        let mut response = (status, dev_error_page(&message, context, retry)).into_response();
+        response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
     let body = format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Server Error</title></head><body style=\"font-family:system-ui,sans-serif;padding:2rem\"><h1>Server Error</h1><pre style=\"white-space:pre-wrap\">{}</pre><script type=\"module\" src=\"/_nata/overlay.js\"></script></body></html>",
         escape_html(message)
@@ -415,9 +473,10 @@ fn print_reply_logs(reply: &crate::worker_pool::Reply) {
 /// Renders a page (or runs a Server Action) and streams the response
 pub async fn handle(root: &Path, target: &str, stylesheet_tags: &str, req: PageRequest<'_>) -> Response {
     let root = crate::rpc::canonicalize(&root).unwrap_or_else(|_| root.to_path_buf());
+    let context = ErrorContext::new(matches!(req.mode, Mode::Action { .. }));
     match page_command(&root, target, stylesheet_tags, req).await {
-        Ok((cmd, input, body)) => stream_response(&root, cmd, input, body).await,
-        Err(message) => error_page(StatusCode::INTERNAL_SERVER_ERROR, &message),
+        Ok((cmd, input, body)) => stream_response_from(&root, cmd, input, body, context).await,
+        Err(message) => error_page(&root, StatusCode::INTERNAL_SERVER_ERROR, &message, context),
     }
 }
 
@@ -479,7 +538,7 @@ pub async fn render_collect(root: &Path, target: &str, stylesheet_tags: &str, re
         }
     }
     if first {
-        return Err("The server worker exited while rendering".to_string());
+        return Err(stream.exit_reason());
     }
     Ok(rendered)
 }
@@ -499,6 +558,7 @@ async fn page_command(root: &Path, target: &str, stylesheet_tags: &str, req: Pag
     let root = root.to_path_buf();
     crate::rpc::RpcExecutor::ensure_runtime_env(&root);
     ensure_flight_runtime(&root).await?;
+    crate::deps::retry_server_packages(&root).await;
     let _ = crate::worker_pool::write_runtime_files(&root);
     let (runtime, ssr_runtime) = runtime_specifiers(&root);
 
@@ -529,23 +589,48 @@ async fn page_command(root: &Path, target: &str, stylesheet_tags: &str, req: Pag
 /// first chunk carries status and headers (a header may be a list, e.g. several `set-cookie`), the
 /// following chunks are the body
 pub async fn stream_response(root: &Path, cmd: &str, input: Value, body: Vec<u8>) -> Response {
-    let mut stream = match crate::worker_pool::call_stream(root, cmd, input, body).await {
-        Ok(stream) => stream,
-        Err(WorkerError::Unavailable(e)) | Err(WorkerError::Failed(e)) => {
-            return error_page(StatusCode::INTERNAL_SERVER_ERROR, &format!("The server worker is unavailable: {e}"))
+    stream_response_from(root, cmd, input, body, ErrorContext::new(true)).await
+}
+
+async fn stream_response_from(root: &Path, cmd: &str, input: Value, body: Vec<u8>, context: ErrorContext) -> Response {
+    let error_page = |status: StatusCode, message: &str| error_page(root, status, message, context);
+    // A page that only waited behind a request that never ends is rendered by the next worker
+    let mut again = (cmd == "rsc").then(|| input.clone());
+    let (stream, first) = {
+        let mut input = input;
+        let mut body = body;
+        loop {
+            let mut stream = match crate::worker_pool::call_stream(root, cmd, input, std::mem::take(&mut body)).await {
+                Ok(stream) => stream,
+                Err(WorkerError::Unavailable(e)) | Err(WorkerError::Failed(e)) => {
+                    return error_page(StatusCode::INTERNAL_SERVER_ERROR, &format!("The server worker is unavailable: {e}"))
+                }
+            };
+            let first = stream.events.recv().await;
+            match again.take().filter(|_| first.is_none() && stream.blocked_by_another()) {
+                Some(copy) => input = copy,
+                None => break (stream, first),
+            }
         }
     };
 
     // The first event is the response head (status, headers), or the final result if it failed early
-    let head = match stream.events.recv().await {
+    let head = match first {
         Some(StreamEvent::Chunk { meta, .. }) => meta["head"].clone(),
         Some(StreamEvent::End(reply)) => {
             print_reply_logs(&reply);
             let message = reply.error().unwrap_or("The page did not render").to_string();
-            let detail = format!("{message}\n\n{}", reply.stderr());
+            // The log usually starts with the same error: said once
+            let log = reply.stderr().trim();
+            let repeated = message.lines().next().is_some_and(|line| log.lines().next().is_some_and(|l| l.ends_with(line)));
+            let detail = match reply.meta["buildError"].as_str() {
+                Some(error) => error.to_string(),
+                None if repeated => log.to_string(),
+                None => format!("{message}\n\n{log}"),
+            };
             return error_page(StatusCode::INTERNAL_SERVER_ERROR, detail.trim());
         }
-        None => return error_page(StatusCode::INTERNAL_SERVER_ERROR, "The server worker exited while rendering"),
+        None => return error_page(StatusCode::INTERNAL_SERVER_ERROR, &stream.exit_reason()),
     };
 
     let status = head["status"].as_u64().and_then(|s| StatusCode::from_u16(s as u16).ok()).unwrap_or(StatusCode::OK);

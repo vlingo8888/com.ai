@@ -44,6 +44,7 @@ import { homedir } from "os";
 import { dirname, join, relative } from "path";
 import { comHome } from "../commands/cache";
 import { parseLockfile, pathSegments, resolveGraph, type LockPackage, type ResolvedGraph } from "./lockfile";
+import { withProjectLock } from "./lock";
 import { extractTgz } from "./tar";
 import { bunEnv } from "../core/self";
 
@@ -152,7 +153,7 @@ export async function ensureLockfile(projectDir: string, bun: string): Promise<b
 
 /** `bun add` / `bun remove` that only update package.json and bun.lock */
 export async function editDependencies(projectDir: string, bun: string, command: "add" | "remove", args: string[]): Promise<void> {
-  await run(bun, [command, "--lockfile-only", ...args], projectDir, RESOLVE_TIMEOUT_MS);
+  await withProjectLock(projectDir, () => run(bun, [command, "--lockfile-only", ...args], projectDir, RESOLVE_TIMEOUT_MS));
 }
 
 // ---------- store entries ----------
@@ -493,6 +494,11 @@ export async function installProject(projectDir: string, bun: string, progress: 
     register(projectDir);
     return { upToDate: true, packages: readProjectState(projectDir)!.entries.length, downloaded: 0, created: 0, skippedScripts: [], ms: performance.now() - started };
   }
+  return withProjectLock(projectDir, () => installLocked(projectDir, bun, progress, started));
+}
+
+/** `installProject` once no other process changes the project's packages */
+async function installLocked(projectDir: string, bun: string, progress: (step: string) => void, started: number): Promise<InstallResult> {
   if (!lockfileCurrent(projectDir)) {
     progress("Resolving package versions (bun install --lockfile-only)...");
     await ensureLockfile(projectDir, bun);

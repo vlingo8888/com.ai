@@ -1,5 +1,6 @@
 import { describe, it, expect } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "fs";
+import { createServer } from "net";
 import { join } from "path";
 import {
   loadZmpConfig,
@@ -57,6 +58,30 @@ describe("Zalo Mini App Dev Engine (zalominiapp/dev)", () => {
     expect(deepLink).toBe(
       "https://zalo.me/app/link/zapps/2071908192560425880/?env=TESTING_LOCAL&clientIp=https://tunnel-a4ece850.myworkbeast.com"
     );
+  });
+
+  it("findAvailablePort keeps looking past a long run of busy ports", async () => {
+    const busy = Array.from({ length: 60 }, (_, i) => Bun.listen({ hostname: "0.0.0.0", port: 18400 + i, socket: { data() {} } }));
+    try {
+      expect(await findAvailablePort(18400)).toBeGreaterThanOrEqual(18460);
+    } finally {
+      busy.forEach((s) => s.stop(true));
+    }
+  });
+
+  it("findAvailablePort skips a port that only localhost over IPv6 uses", async () => {
+    const other = createServer();
+    const listening = await new Promise<boolean>((resolve) => {
+      other.once("error", () => resolve(false));
+      other.listen(18390, "::1", () => resolve(true));
+    });
+    // No IPv6 here: nothing to check
+    if (!listening) return;
+    try {
+      expect(await findAvailablePort(18390)).toBeGreaterThan(18390);
+    } finally {
+      other.close();
+    }
   });
 
   it("findAvailablePort finds an open port without colliding", async () => {

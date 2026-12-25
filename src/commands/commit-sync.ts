@@ -9,8 +9,10 @@ import { dirname, extname, join, relative } from "path";
 import type { CommitFile, CommitInfo, CreateCommitResponse, NataApiClient } from "../core/api";
 import type { LocalViewConfig } from "../core/config";
 import { compileAllEs5 } from "../core/es5";
+import { publicUrlPath } from "../core/publish-state";
+import { brokenServerFiles } from "../core/server-code";
 import { studioEvent } from "../core/studio";
-import { IGNORED_DIRS, IGNORED_EXTENSIONS, IGNORED_FILES, isBinaryFile, isCodeFile } from "./save";
+import { IGNORED_EXTENSIONS, IGNORED_FILES, isBinaryFile, isCodeFile, isIgnoredDir } from "./save";
 
 /** Same limits as the server (code-store MAX_FILE_BYTES / MAX_PROJECT_BYTES) */
 export const COMMIT_MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -34,7 +36,7 @@ export function scanForCommit(dir: string, skipped: string[] = [], codeOnly = fa
     const full = join(dir, entry.name);
     const rel = relative(baseDir, full).replace(/\\/g, "/");
     if (entry.isDirectory()) {
-      if (IGNORED_DIRS.has(entry.name)) continue;
+      if (isIgnoredDir(rel)) continue;
       out.push(...scanForCommit(full, skipped, codeOnly, baseDir));
       continue;
     }
@@ -42,7 +44,8 @@ export function scanForCommit(dir: string, skipped: string[] = [], codeOnly = fa
     if (IGNORED_FILES.has(entry.name)) continue;
     if (entry.name === ".env" || entry.name.startsWith(".env.")) continue;
     if (IGNORED_EXTENSIONS.has(extname(entry.name).toLowerCase())) continue;
-    if (codeOnly && !isCodeFile(entry.name)) {
+    // `public/` is published too: without it in the cloud, another computer would publish a site missing its images
+    if (codeOnly && !isCodeFile(entry.name) && !rel.startsWith("public/")) {
       skipped.push(rel);
       continue;
     }
@@ -78,6 +81,17 @@ async function pool<T, R>(items: T[], fn: (item: T) => Promise<R>): Promise<R[]>
   return out;
 }
 
+async function retry<T>(run: () => Promise<T>, tries = 3): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await run();
+    } catch (err) {
+      if (i >= tries) throw err;
+      await Bun.sleep(500 * i);
+    }
+  }
+}
+
 export interface DownloadedFile {
   path: string;
   data: Uint8Array;
@@ -90,8 +104,12 @@ export async function downloadCommit(client: NataApiClient, viewId: number, comm
   if (!commit.id) return [];
   const id = commit.id;
   return pool(commit.files, async (f) => {
-    const data = await client.getCommitBlob(viewId, id, f.hash);
-    if (sha256(data) !== f.hash) throw new Error(`Downloaded ${f.path} does not match its hash`);
+    // One network hiccup among hundreds of files must not fail the whole download
+    const data = await retry(async () => {
+      const d = await client.getCommitBlob(viewId, id, f.hash);
+      if (sha256(d) !== f.hash) throw new Error(`Downloaded ${f.path} does not match its hash`);
+      return d;
+    });
     const file: DownloadedFile = { path: f.path, data, hash: f.hash };
     if (!isBinaryFile(f.path, Buffer.from(data))) file.text = Buffer.from(data).toString("utf-8");
     return file;
@@ -109,6 +127,26 @@ export async function writeFiles(dir: string, files: DownloadedFile[]): Promise<
   }
 }
 
+/** Server code that does not compile, found before a publish: nothing was saved (a save is live at once for it) */
+export class CompileError extends Error {
+  constructor(public readonly files: Array<{ path: string; message: string }>) {
+    super(`Build failed:\n${files.map((f) => f.message).join("\n")}`);
+    this.name = "CompileError";
+  }
+}
+
+/** First line of a compiler message, as "path:line:column: text" */
+export const compileMessage = (f: { path: string; message: string }) => {
+  const line = f.message.split("\n")[0].replace(/^\.\//, "");
+  return { path: f.path, message: line.startsWith(f.path) ? line : `${f.path}: ${line}` };
+};
+
+/** Throws when code the published app runs on the server does not compile */
+export function checkServerCode(failed: Array<{ path: string; message: string }>, files: Array<{ path: string; content: string }>): void {
+  const broken = brokenServerFiles(failed, files);
+  if (broken.length > 0) throw new CompileError(broken.map(compileMessage));
+}
+
 export interface CommitPushResult {
   response: CreateCommitResponse;
   /** Files of the new version, for `.nata/view.json` */
@@ -117,6 +155,8 @@ export interface CommitPushResult {
   uploadedBytes: number;
   failedEs5: Array<{ path: string; message: string }>;
   totalBytes: number;
+  /** `forPublish`: images left out because the project would be over the size limit */
+  leftOut: string[];
 }
 
 /**
@@ -129,7 +169,7 @@ export async function pushAsCommit(
   viewId: number,
   local: LocalFile[],
   deleted: string[],
-  options: { baseCommit?: string; baseUpdatedAt?: string; message?: string; force?: boolean; head?: CommitInfo | null }
+  options: { baseCommit?: string; baseUpdatedAt?: string; message?: string; force?: boolean; head?: CommitInfo | null; forPublish?: boolean }
 ): Promise<CommitPushResult | null> {
   const head = options.head !== undefined ? options.head : await client.getHeadCommit(viewId);
   if (head === null) return null;
@@ -148,6 +188,7 @@ export async function pushAsCommit(
       if (f.es5) es5ByPath.set(f.path, f.es5);
     }
   }
+  if (options.forPublish) checkServerCode(failedEs5, texts);
   for (const f of local) {
     const hash = sha256(f.data);
     blobs.set(hash, f.data);
@@ -160,8 +201,22 @@ export async function pushAsCommit(
     }
     manifest.set(f.path, entry);
   }
+  let totalBytes = [...manifest.values()].reduce((n, f) => n + f.size, 0);
+  // Too many images must not stop a publish: it sends them to the site itself
+  const leftOut: string[] = [];
+  if (options.forPublish && totalBytes > COMMIT_MAX_PROJECT_BYTES) {
+    const saved = new Map((head.files || []).map((f) => [f.path, f]));
+    const images = [...manifest.values()].filter((f) => publicUrlPath(f.path) && !isCodeFile(f.path) && saved.get(f.path)?.hash !== f.hash);
+    for (const f of images.sort((a, b) => b.size - a.size)) {
+      if (totalBytes <= COMMIT_MAX_PROJECT_BYTES) break;
+      const before = saved.get(f.path);
+      if (before) manifest.set(f.path, before);
+      else manifest.delete(f.path);
+      totalBytes += (before?.size ?? 0) - f.size;
+      leftOut.push(f.path);
+    }
+  }
   const files = [...manifest.values()].sort((a, b) => a.path.localeCompare(b.path));
-  const totalBytes = files.reduce((n, f) => n + f.size, 0);
   if (totalBytes > COMMIT_MAX_PROJECT_BYTES) {
     const largest = [...files].sort((a, b) => b.size - a.size).slice(0, 5).map((f) => ({ path: f.path, size: f.size }));
     studioEvent({ type: "save-too-large", totalBytes, limit: COMMIT_MAX_PROJECT_BYTES, largest });
@@ -175,16 +230,26 @@ export async function pushAsCommit(
   // Upload = 20 → 90 % of the bar, by bytes
   const toUpload = missing.reduce((n, h) => n + (blobs.get(h)?.byteLength ?? 0), 0);
   let uploadedBytes = 0;
+  /** Bytes of the files being sent right now */
+  const sending = new Map<string, number>();
   let shown = -1;
   const reportUpload = () => {
-    const percent = 20 + Math.floor((70 * uploadedBytes) / Math.max(1, toUpload));
-    if (percent !== shown) studioEvent({ type: "save-progress", stage: "upload", percent: (shown = percent) });
+    const sentBytes = Math.min(toUpload, [...sending.values()].reduce((a, b) => a + b, uploadedBytes));
+    const percent = 20 + Math.floor((70 * sentBytes) / Math.max(1, toUpload));
+    // A file sent again after an error starts over: the bar waits instead of going back
+    if (percent > shown) studioEvent({ type: "save-progress", stage: "upload", percent: (shown = percent), sentBytes, totalBytes: toUpload });
   };
   reportUpload();
   await pool(missing, async (hash) => {
     const data = blobs.get(hash);
     if (!data) throw new Error(`The cloud lost a file (${hash.slice(0, 8)}); clone the project again`);
-    await client.putBlob(viewId, hash, data);
+    await retry(() =>
+      client.putBlob(viewId, hash, data, (sent) => {
+        sending.set(hash, sent);
+        reportUpload();
+      })
+    );
+    sending.delete(hash);
     uploadedBytes += data.byteLength;
     reportUpload();
   });
@@ -198,5 +263,5 @@ export async function pushAsCommit(
   });
   studioEvent({ type: "save-progress", stage: "done", percent: 100 });
   const tracked = files.map((f) => ({ path: f.path, size: f.size, checksum: f.hash }));
-  return { response, tracked, uploaded: missing.length, uploadedBytes, failedEs5, totalBytes };
+  return { response, tracked, uploaded: missing.length, uploadedBytes, failedEs5, totalBytes, leftOut: leftOut.sort() };
 }

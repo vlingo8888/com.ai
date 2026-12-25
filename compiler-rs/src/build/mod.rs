@@ -123,6 +123,13 @@ pub async fn run(root: PathBuf, target: String) -> Result<(), String> {
         summary.first_load_js = bundle.gzip_size(&urls);
     }
 
+    // Every page was compiled: `com start` gives any of them the whole set
+    let (css, version) = crate::font_loader::stylesheet(&root).await;
+    if !css.is_empty() {
+        std::fs::write(out.join("fonts.css"), &css).map_err(|e| e.to_string())?;
+        manifest.fonts = Some(manifest::FontStyles { file: "fonts.css".to_string(), version, local: crate::font_loader::local_font_files(&root) });
+    }
+
     profile_mark("Writing the manifest");
     manifest::save(&root, &manifest)?;
     manifest::install(manifest.clone());

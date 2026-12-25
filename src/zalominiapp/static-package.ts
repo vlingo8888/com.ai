@@ -4,6 +4,7 @@
 // classic script `assets/app.js`, which then imports the app's entry module from the same folder.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
+import { collectPublicFiles } from "../core/public-files";
 
 export interface ZaloStaticPayload {
   /** File name of the entry module (`entry-<hash>.js`) */
@@ -81,15 +82,67 @@ export function zaloBootstrap(entry: string, options: ZaloPackageOptions): strin
 `;
 }
 
+/** Zalo refuses packages that are too big; its limit is not told in advance */
+const LARGE_PUBLIC_BYTES = 10 * 1024 * 1024;
+
+/**
+ * `public/` files in the package. The container owns "/", so a path the code writes out ("/logo.png") becomes
+ * relative to the package's folder; only the files used that way are packed. A path put together at run time
+ * (`/img/${id}.png`) cannot be found here: it is reported.
+ */
+export function packPublicFiles(projectDir: string, payload: ZaloStaticPayload) {
+  const taken = new Set(["/app.js", "/app.css", ...payload.files.map((f) => `/${f.path}`)]);
+  const files = collectPublicFiles(projectDir).filter((f) => !taken.has(f.path));
+  if (files.length === 0) return { payload, used: [], warnings: [] };
+  const byPath = new Map(files.map((f) => [f.path, f]));
+  const used = new Set<string>();
+  const relative = (path: string) => {
+    let file = byPath.get(path);
+    if (!file) {
+      try {
+        file = byPath.get(decodeURI(path).normalize("NFC"));
+      } catch {}
+    }
+    if (!file) return null;
+    used.add(file.path);
+    return `.${path}`;
+  };
+  const js = (code: string) => code.replace(/(["'`])(\/[^"'`\\\n$]+)\1/g, (all, quote, path) => {
+    const to = relative(path);
+    return to ? quote + to + quote : all;
+    // An inline style, `url(/logo.png)`: only at the start, a class name (`bg-[url(/a.png)]`) must stay as it is
+  }).replace(/(["'`]url\()(\/[^"'`\\\n$)]+)\)/g, (all, start, path) => {
+    const to = relative(path);
+    return to ? `${start}${to})` : all;
+  });
+  const css = (code: string) => code.replace(/url\(\s*(["']?)(\/[^"')]+)\1\s*\)/g, (all, quote, path) => {
+    const to = relative(path);
+    return to ? `url(${quote}${to}${quote})` : all;
+  });
+  const packed: ZaloStaticPayload = {
+    ...payload,
+    css: payload.css && css(payload.css),
+    files: payload.files.map((f) => (f.text !== undefined && f.path.endsWith(".js") ? { ...f, text: js(f.text) } : f)),
+  };
+  const code = payload.files.map((f) => f.text ?? "").join("\n");
+  const built = [...new Set(files.filter((f) => !used.has(f.path)).map((f) => f.path.slice(0, f.path.lastIndexOf("/") + 1)))]
+    .filter((folder) => folder !== "/" && ['"', "'", "`"].some((quote) => code.includes(quote + folder)));
+  const result = files.filter((f) => used.has(f.path));
+  const warnings = built.map((folder) => `public${folder}: images whose path is put together while the app runs do not show in this Zalo package; write the full path of each image, or import it in the code`);
+  const bytes = result.reduce((n, f) => n + f.size, 0);
+  if (bytes > LARGE_PUBLIC_BYTES) warnings.push(`public/: ${Math.round(bytes / 1024 / 1024)} MB of images in the package; Zalo may refuse it, use smaller images`);
+  return { payload: packed, used: result, warnings };
+}
+
 const safeName = (path: string) => !!path && !path.startsWith("/") && !path.split(/[\\/]/).includes("..");
 
 /** Writes the package into `outputDir`. Resolves with the number of files and their total size. */
 export function writeZaloPackage(
   projectDir: string,
   outputDir: string,
-  payload: ZaloStaticPayload,
+  build: ZaloStaticPayload,
   options: ZaloPackageOptions
-): { files: number; bytes: number } {
+): { files: number; bytes: number; warnings: string[] } {
   const assetsDir = join(outputDir, "assets");
   mkdirSync(assetsDir, { recursive: true });
   let files = 0;
@@ -101,6 +154,8 @@ export function writeZaloPackage(
     bytes += typeof content === "string" ? Buffer.byteLength(content) : content.length;
   };
 
+  const { payload, used, warnings } = packPublicFiles(projectDir, build);
+  for (const f of used) write(join(assetsDir, f.path), readFileSync(f.file));
   for (const f of payload.files) {
     if (!safeName(f.path)) throw new Error(`Unexpected file name in the build: ${f.path}`);
     write(join(assetsDir, f.path), f.text ?? new Uint8Array(Buffer.from(f.base64 ?? "", "base64")));
@@ -147,5 +202,5 @@ export function writeZaloPackage(
 </html>
 `
   );
-  return { files, bytes };
+  return { files, bytes, warnings };
 }
